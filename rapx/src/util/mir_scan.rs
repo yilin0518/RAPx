@@ -1,5 +1,5 @@
 use crate::compat::MirTerminatorExt as _;
-use rustc_hir::{Safety, def_id::DefId};
+use rustc_hir::{Safety, def::DefKind, def_id::DefId};
 use rustc_middle::{
     mir::{
         Body, Local, Operand, Place, ProjectionElem, Rvalue, StatementKind,
@@ -13,9 +13,16 @@ use super::mir_utils::dep_callee_def_id;
 
 /// Returns the [`Safety`] (`Safe`/`Unsafe`) of a function's signature.
 pub fn get_fn_safety(tcx: TyCtxt<'_>, def_id: DefId) -> Safety {
-    let poly_fn_sig = tcx.fn_sig(def_id);
-    let fn_sig = poly_fn_sig.skip_binder();
-    fn_sig.safety()
+    match tcx.def_kind(def_id) {
+        DefKind::Fn | DefKind::AssocFn | DefKind::Ctor(..) => {
+            let poly_fn_sig = tcx.fn_sig(def_id);
+            let fn_sig = poly_fn_sig.skip_binder();
+            fn_sig.safety()
+        }
+        // Closures and coroutines do not support `tcx.fn_sig` (rustc ICEs if queried);
+        // invoking a closure is safe and any `unsafe` inside its body is analyzed via MIR.
+        _ => Safety::Safe,
+    }
 }
 
 /// Helper checking if a [`Place`] involves raw pointer dereference.
