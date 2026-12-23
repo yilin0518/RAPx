@@ -145,46 +145,220 @@ impl<'tcx> Visitor<'tcx> for DocAuditVisitor<'tcx> {
     }
 }
 
-/// Analyze doc comment lines for a `# Safety` section with non-empty content.
-pub fn analyze_safety_doc(docs: &[String]) -> DocStatus {
-    let mut has_any_doc = false;
+/// Structured result of parsing a Rustdoc comment for Markdown safety headings (H1–H6).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParsedSafetyDoc {
+    pub status: DocStatus,
+    /// Extracted safety section text (if present).
+    pub section: Option<String>,
+    /// Raw matched Markdown ATX heading line (e.g. `"# Safety"`, `"## Safety"`).
+    pub heading: Option<String>,
+    /// `true` iff the section uses a standard Markdown level-1 heading (`# ...`).
+    pub is_standard_h1: bool,
+    /// Non-`None` when safety documentation uses a Markdown level-2..6 heading instead of level-1 `# Safety`.
+    pub format_warning: Option<String>,
+}
+
+/// Parse ATX Markdown heading (`# ...` through `###### ...`), returning `(level, title)`.
+fn parse_atx_heading(trimmed: &str) -> Option<(usize, &str)> {
+    let hashes = trimmed.bytes().take_while(|&b| b == b'#').count();
+    if hashes == 0 || hashes > 6 {
+        return None;
+    }
+    let rest = &trimmed[hashes..];
+    if !rest.is_empty() && !rest.starts_with(char::is_whitespace) {
+        return None;
+    }
+    let title = rest.trim().trim_end_matches('#').trim();
+    Some((hashes, title))
+}
+
+/// Case-insensitive ASCII word-boundary search (e.g., matches `"safety"` without matching `"unsafety"`).
+fn contains_word_ci(haystack: &str, needle_lower: &str) -> bool {
+    let h = haystack.to_ascii_lowercase();
+    let bytes = h.as_bytes();
+    let nlen = needle_lower.len();
+    let mut start = 0;
+    while let Some(rel) = h[start..].find(needle_lower) {
+        let pos = start + rel;
+        let end = pos + nlen;
+        let left_ok = pos == 0 || (!bytes[pos - 1].is_ascii_alphanumeric() && bytes[pos - 1] != b'_');
+        let right_ok =
+            end == bytes.len() || (!bytes[end].is_ascii_alphanumeric() && bytes[end] != b'_');
+        if left_ok && right_ok {
+            return true;
+        }
+        start = pos + 1;
+    }
+    false
+}
+
+/// Parse doc comment lines for Markdown ATX safety headings (`#` through `######`).
+///
+/// Only Markdown ATX headings (levels 1–6) containing the word `safety` are recognized.
+/// Level-1 headings are treated as standard; levels 2–6 are still classified as
+/// `DocStatus::HasSafetyDoc` with a `format_warning` indicating the heading level mismatch.
+/// Non-heading labels (`**Safety:**`, `Safety:`), Setext headings, and unheaded prose
+/// are NOT treated as safety sections.
+pub fn parse_safety_doc(docs: &[String]) -> ParsedSafetyDoc {
+    let all_lines: Vec<&str> = docs.iter().flat_map(|s| s.lines()).collect();
+    let has_any_doc = all_lines.iter().any(|l| !l.trim().is_empty());
+    if !has_any_doc {
+        return ParsedSafetyDoc {
+            status: DocStatus::NoDoc,
+            section: None,
+            heading: None,
+            is_standard_h1: false,
+            format_warning: None,
+        };
+    }
+
     let mut in_code_block = false;
     let mut in_safety = false;
-    let mut has_safety_body = false;
+    let mut safety_heading_level: Option<usize> = None;
+    let mut matched_heading: Option<String> = None;
+    let mut is_standard_h1 = false;
+    let mut section_lines: Vec<String> = Vec::new();
 
-    for raw_line in docs.iter().flat_map(|s| s.lines()) {
+    for raw_line in all_lines {
         let trimmed = raw_line.trim();
-        if !trimmed.is_empty() {
-            has_any_doc = true;
-        }
 
         if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
             in_code_block = !in_code_block;
             if in_safety {
-                has_safety_body = true;
+                section_lines.push(raw_line.to_string());
             }
             continue;
         }
 
-        if !in_code_block {
-            if trimmed == "# Safety" {
+        if !in_code_block
+            && let Some((level, title)) = parse_atx_heading(trimmed)
+        {
+            if !in_safety && contains_word_ci(title, "safety") {
                 in_safety = true;
+                safety_heading_level = Some(level);
+                matched_heading = Some(trimmed.to_string());
+                is_standard_h1 = level == 1;
                 continue;
-            } else if in_safety && trimmed.starts_with("# ") {
-                in_safety = false;
+            } else if in_safety {
+                // Stop at any sibling/higher-level heading (e.g. `## Panics` ends `## Safety`).
+                let stop_level = safety_heading_level.unwrap_or(1);
+                if level <= stop_level {
+                    break;
+                }
             }
         }
 
-        if in_safety && !trimmed.is_empty() {
-            has_safety_body = true;
+        if in_safety {
+            section_lines.push(raw_line.to_string());
         }
     }
 
-    if !has_any_doc {
-        DocStatus::NoDoc
-    } else if has_safety_body {
-        DocStatus::HasSafetyDoc
-    } else {
-        DocStatus::DocWithoutSafety
+    let extracted = section_lines.join("\n").trim().to_string();
+    if matched_heading.is_some() && !extracted.is_empty() {
+        let format_warning = if is_standard_h1 {
+            None
+        } else {
+            Some(format!(
+                "Safety section uses Markdown level-{} heading `{}` instead of level-1 `# Safety`.",
+                safety_heading_level.unwrap_or(2),
+                matched_heading.as_deref().unwrap_or("")
+            ))
+        };
+        return ParsedSafetyDoc {
+            status: DocStatus::HasSafetyDoc,
+            section: Some(extracted),
+            heading: matched_heading,
+            is_standard_h1,
+            format_warning,
+        };
+    }
+
+    ParsedSafetyDoc {
+        status: DocStatus::DocWithoutSafety,
+        section: None,
+        heading: None,
+        is_standard_h1: false,
+        format_warning: None,
+    }
+}
+
+/// Analyze doc comment lines for safety documentation.
+pub fn analyze_safety_doc(docs: &[String]) -> DocStatus {
+    parse_safety_doc(docs).status
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_standard_h1_safety_heading() {
+        let docs =
+            vec!["Summary.\n\n# Safety\n\n`ptr` must be valid.\n\n# Panics\n\nNever.".to_string()];
+        let parsed = parse_safety_doc(&docs);
+        assert_eq!(parsed.status, DocStatus::HasSafetyDoc);
+        assert_eq!(parsed.heading.as_deref(), Some("# Safety"));
+        assert!(parsed.is_standard_h1);
+        assert!(parsed.format_warning.is_none());
+        assert_eq!(parsed.section.as_deref(), Some("`ptr` must be valid."));
+    }
+
+    #[test]
+    fn parses_h2_safety_heading_with_format_warning_and_stops_at_h2_sibling() {
+        let docs = vec![
+            "Summary.\n\n## Safety\n\n`ptr` must be aligned.\n\n## Panics\n\nPanics on OOB."
+                .to_string(),
+        ];
+        let parsed = parse_safety_doc(&docs);
+        assert_eq!(parsed.status, DocStatus::HasSafetyDoc);
+        assert_eq!(parsed.heading.as_deref(), Some("## Safety"));
+        assert!(!parsed.is_standard_h1);
+        assert!(parsed.format_warning.is_some());
+        assert_eq!(parsed.section.as_deref(), Some("`ptr` must be aligned."));
+    }
+
+    #[test]
+    fn parses_h3_through_h6_safety_headings_with_format_warning() {
+        for (heading, body) in [
+            ("### Safety", "Caller must uphold invariant."),
+            ("###### Safety", "Pointer must remain live."),
+        ] {
+            let docs = vec![format!("{heading}\n\n{body}\n\n# Panics\n\nNever.")];
+            let parsed = parse_safety_doc(&docs);
+            assert_eq!(parsed.status, DocStatus::HasSafetyDoc);
+            assert_eq!(parsed.heading.as_deref(), Some(heading));
+            assert!(!parsed.is_standard_h1);
+            assert!(parsed.format_warning.is_some());
+            assert_eq!(parsed.section.as_deref(), Some(body));
+        }
+    }
+
+    #[test]
+    fn rejects_non_markdown_heading_labels_and_prose() {
+        for doc in [
+            "**Safety:** Caller must initialize memory.",
+            "Safety: Caller must initialize memory.",
+            "Safety\n---\nCaller must initialize memory.",
+            "For safety, `len` must not exceed capacity.",
+        ] {
+            let parsed = parse_safety_doc(&[doc.to_string()]);
+            assert_eq!(
+                parsed.status,
+                DocStatus::DocWithoutSafety,
+                "expected DocWithoutSafety for: {doc}"
+            );
+            assert!(parsed.section.is_none());
+            assert!(parsed.heading.is_none());
+            assert!(parsed.format_warning.is_none());
+        }
+    }
+
+    #[test]
+    fn does_not_confuse_unsafe_word_or_code_block_with_safety_doc() {
+        let docs = vec!["An unsafe helper.\n```rust\n// # Safety\nlet x = 1;\n```".to_string()];
+        let parsed = parse_safety_doc(&docs);
+        assert_eq!(parsed.status, DocStatus::DocWithoutSafety);
+        assert!(parsed.section.is_none());
     }
 }
