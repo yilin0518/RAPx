@@ -1,3 +1,4 @@
+mod agent;
 mod analyze;
 mod audit;
 mod check;
@@ -6,6 +7,7 @@ pub mod help;
 use clap::{Args, Subcommand};
 
 pub use crate::verify::config::{PostfixRepeat, VerifyConfig, VerifyMode};
+pub use agent::*;
 pub use analyze::*;
 pub use audit::*;
 pub use check::*;
@@ -39,6 +41,8 @@ pub enum Commands {
     Verify(VerifyConfig),
     /// audit safety and documentation metrics on the crate, e.g., safety documentation coverage
     Audit(AuditArgs),
+    /// on-demand structured static analysis queries designed for AI Agents
+    Agent(AgentArgs),
 }
 
 impl RapxArgs {

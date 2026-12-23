@@ -1,0 +1,1318 @@
+{
+  "version": 3,
+  "slot_catalog": [
+    {
+      "slot_id": "ptr.non_null",
+      "tier": 1,
+      "default_category": "raw_ptr_read",
+      "requirement_template": "Pointer must be non-null (note if dangling non-null is permitted for ZST or count == 0).",
+      "attribution_policy": "ptr_non_null"
+    },
+    {
+      "slot_id": "ptr.valid_for_reads",
+      "tier": 1,
+      "default_category": "raw_ptr_read",
+      "requirement_template": "Pointer must be valid for reads of the target byte range within a single allocated object.",
+      "attribution_policy": "ptr_general"
+    },
+    {
+      "slot_id": "ptr.valid_for_writes",
+      "tier": 1,
+      "default_category": "raw_ptr_write",
+      "requirement_template": "Pointer must be valid for writes of the target byte range within a single allocated object.",
+      "attribution_policy": "ptr_general"
+    },
+    {
+      "slot_id": "ptr.valid_trait_object_metadata",
+      "tier": 1,
+      "default_category": "raw_ptr_read",
+      "requirement_template": "Fat pointer vtable/metadata must be valid for the concrete dynamic type of the pointee.",
+      "attribution_policy": "ptr_general"
+    },
+    {
+      "slot_id": "ptr.aligned",
+      "tier": 2,
+      "default_category": "raw_ptr_read",
+      "requirement_template": "Pointer must be properly aligned for `T` (omit/relax only for explicitly unaligned operations).",
+      "attribution_policy": "ptr_general"
+    },
+    {
+      "slot_id": "ptr.initialized_value",
+      "tier": 3,
+      "default_category": "raw_ptr_read",
+      "requirement_template": "Pointed-to memory must contain a properly initialized, bit-valid value of type `T`.",
+      "attribution_policy": "ptr_general"
+    },
+    {
+      "slot_id": "mem.initialized_and_valid",
+      "tier": 3,
+      "default_category": "uninit_or_assume_init",
+      "requirement_template": "The value/memory must be fully initialized and satisfy all type validity invariants of `T` before being assumed initialized or read.",
+      "attribution_policy": "always_caller"
+    },
+    {
+      "slot_id": "mem.valid_bit_pattern",
+      "tier": 3,
+      "default_category": "uninit_or_assume_init",
+      "requirement_template": "The underlying bytes must represent a bit-valid value of type `T` (satisfying all type validity invariants).",
+      "attribution_policy": "ptr_general"
+    },
+    {
+      "slot_id": "mem.no_uninit_padding",
+      "tier": 3,
+      "default_category": "uninit_or_assume_init",
+      "requirement_template": "The memory representation must not contain uninitialized padding bytes where raw bytes are read.",
+      "attribution_policy": "always_caller"
+    },
+    {
+      "slot_id": "transmute.valid_bit_pattern",
+      "tier": 3,
+      "default_category": "transmute_or_cast",
+      "requirement_template": "Source bit pattern (including padding/uninit bytes and provenance) must represent a valid value of the destination type.",
+      "attribution_policy": "always_caller"
+    },
+    {
+      "slot_id": "union.active_field_valid",
+      "tier": 3,
+      "default_category": "union_field_access",
+      "requirement_template": "The accessed union field must currently hold a properly initialized, valid value of that field's type.",
+      "attribution_policy": "always_caller"
+    },
+    {
+      "slot_id": "slice.utf8_invariant",
+      "tier": 3,
+      "default_category": "slice_from_raw",
+      "requirement_template": "The byte slice must contain valid UTF-8.",
+      "attribution_policy": "always_caller"
+    },
+    {
+      "slot_id": "slice.cstr_nul_invariant",
+      "tier": 3,
+      "default_category": "slice_from_raw",
+      "requirement_template": "The memory must contain a valid NUL terminator with no interior NUL bytes within a single allocated object.",
+      "attribution_policy": "always_caller"
+    },
+    {
+      "slot_id": "slice.total_byte_size_le_isize_max",
+      "tier": 4,
+      "default_category": "slice_from_raw",
+      "requirement_template": "Total slice size `len * size_of::<T>()` must be no larger than `isize::MAX` and address range must not wrap.",
+      "attribution_policy": "ptr_general"
+    },
+    {
+      "slot_id": "slice.valid_and_initialized_range",
+      "tier": 4,
+      "default_category": "slice_from_raw",
+      "requirement_template": "Data pointer must be non-null, aligned, and valid for reads (and writes for mut) of `len` initialized `T` elements within one allocated object for the returned lifetime.",
+      "attribution_policy": "ptr_general"
+    },
+    {
+      "slot_id": "ptr_arith.isize_overflow",
+      "tier": 4,
+      "default_category": "raw_ptr_arith",
+      "requirement_template": "Computed byte offset must not overflow `isize` and must not wrap around the address space.",
+      "attribution_policy": "ptr_general"
+    },
+    {
+      "slot_id": "value.bounds_or_no_overflow",
+      "tier": 4,
+      "default_category": "unchecked_arith_or_index",
+      "requirement_template": "Caller must ensure index is within bounds, arithmetic does not overflow/divide-by-zero, or the unchecked value invariant holds (including any receiver length/capacity invariant).",
+      "attribution_policy": "always_caller"
+    },
+    {
+      "slot_id": "ptr_arith.same_allocated_object",
+      "tier": 5,
+      "default_category": "raw_ptr_arith",
+      "requirement_template": "Starting and resulting pointers must be in bounds or one byte past the end of the same allocated object (check same-address / zero-offset exemption).",
+      "attribution_policy": "ptr_general"
+    },
+    {
+      "slot_id": "alloc.same_allocator_and_layout",
+      "tier": 5,
+      "default_category": "alloc_layout",
+      "requirement_template": "Pointer must denote a currently allocated block from the same allocator with a matching/compatible `Layout` (and non-zero size if required by the allocator API).",
+      "attribution_policy": "always_caller"
+    },
+    {
+      "slot_id": "mem.ownership_and_liveness",
+      "tier": 5,
+      "default_category": "alloc_layout",
+      "requirement_template": "Caller must transfer/hold exclusive ownership and the backing allocation must remain live for the required duration without double-free.",
+      "attribution_policy": "always_caller"
+    },
+    {
+      "slot_id": "ptr.non_overlap",
+      "tier": 6,
+      "default_category": "raw_ptr_write",
+      "requirement_template": "Source and destination memory regions must not overlap.",
+      "attribution_policy": "ptr_general"
+    },
+    {
+      "slot_id": "ptr.aliasing_and_lifetime",
+      "tier": 6,
+      "default_category": "raw_ptr_read",
+      "requirement_template": "Access must obey Rust's aliasing rules (no conflicting mutable/shared references or data races for the access/returned lifetime).",
+      "attribution_policy": "ptr_general"
+    },
+    {
+      "slot_id": "static_mut.exclusive_sync",
+      "tier": 6,
+      "default_category": "static_mut",
+      "requirement_template": "Access to mutable static must not create aliasing references or data races across threads/re-entrancy.",
+      "attribution_policy": "always_caller"
+    },
+    {
+      "slot_id": "sync.aliasing_and_race_freedom",
+      "tier": 6,
+      "default_category": "interior_mut_or_sync",
+      "requirement_template": "Caller must prevent data races and aliasing violations when accessing memory through `UnsafeCell` or atomic pointers.",
+      "attribution_policy": "always_caller"
+    },
+    {
+      "slot_id": "target_feature.cpu_support",
+      "tier": 6,
+      "default_category": "simd_or_target_feature",
+      "requirement_template": "The executing CPU must support all required target features (e.g., via runtime feature detection or matching `#[target_feature]`) before calling this function.",
+      "attribution_policy": "always_caller"
+    },
+    {
+      "slot_id": "fn_ptr.abi_and_contract",
+      "tier": 6,
+      "default_category": "fn_ptr_call",
+      "requirement_template": "Indirect unsafe function pointer target must match the declared ABI, parameter/return layout, unwind behavior, and target safety preconditions.",
+      "attribution_policy": "always_caller"
+    },
+    {
+      "slot_id": "drop.valid_and_no_double_drop",
+      "tier": 7,
+      "default_category": "drop_in_place",
+      "requirement_template": "Value must be valid for dropping and must not be used or dropped again afterward (unless re-initialized).",
+      "attribution_policy": "always_caller"
+    },
+    {
+      "slot_id": "type_invariant.preserved",
+      "tier": 7,
+      "default_category": "struct_invariant_mutation",
+      "requirement_template": "Caller must uphold all type invariants of `Self` (e.g., `new_len <= capacity` and initialized elements) so subsequent safe methods cannot trigger UB.",
+      "attribution_policy": "always_caller"
+    },
+    {
+      "slot_id": "pin.structural_pinning_invariant",
+      "tier": 7,
+      "default_category": "struct_invariant_mutation",
+      "requirement_template": "Pinned pointee must not be moved or invalidated before its `Drop` runs, upholding `Pin` structural guarantees.",
+      "attribution_policy": "always_caller"
+    },
+    {
+      "slot_id": "trait.implementor_invariants",
+      "tier": 7,
+      "default_category": "unsafe_trait",
+      "requirement_template": "Document the exact invariants every `unsafe impl` must uphold so safe callers cannot trigger UB.",
+      "attribution_policy": "always_caller"
+    },
+    {
+      "slot_id": "ptr.zst_or_zero_len_exemption",
+      "tier": 8,
+      "default_category": "raw_ptr_read",
+      "requirement_template": "Verify exact boundary exemptions when `size_of::<T>() == 0` or element count is 0 (confirm via Miri).",
+      "attribution_policy": "verify_with_miri"
+    },
+    {
+      "slot_id": "const_eval.provenance_and_ctfe",
+      "tier": 8,
+      "default_category": "const_fn",
+      "requirement_template": "Function is `const fn`: verify whether const-evaluation imposes stricter rules (e.g., forbidding pointer provenance bytes) beyond runtime Miri.",
+      "attribution_policy": "verify_with_miri"
+    }
+  ],
+  "hazard_to_slots": {
+    "raw_ptr_read": [
+      "ptr.non_null",
+      "ptr.valid_for_reads",
+      "ptr.initialized_value",
+      "ptr.aligned",
+      "ptr.aliasing_and_lifetime",
+      "ptr.zst_or_zero_len_exemption"
+    ],
+    "raw_ptr_write": [
+      "ptr.non_null",
+      "ptr.valid_for_writes",
+      "ptr.aligned",
+      "ptr.aliasing_and_lifetime",
+      "ptr.zst_or_zero_len_exemption"
+    ],
+    "raw_ptr_unaligned_read": [
+      "ptr.non_null",
+      "ptr.valid_for_reads",
+      "ptr.initialized_value",
+      "ptr.aliasing_and_lifetime",
+      "ptr.zst_or_zero_len_exemption"
+    ],
+    "raw_ptr_unaligned_write": [
+      "ptr.non_null",
+      "ptr.valid_for_writes",
+      "ptr.aliasing_and_lifetime",
+      "ptr.zst_or_zero_len_exemption"
+    ],
+    "ptr_to_cell_ref": [
+      "ptr.non_null",
+      "ptr.valid_for_reads",
+      "ptr.aligned",
+      "sync.aliasing_and_race_freedom",
+      "ptr.zst_or_zero_len_exemption"
+    ],
+    "raw_ptr_arith": [
+      "ptr_arith.same_allocated_object",
+      "ptr_arith.isize_overflow"
+    ],
+    "slice_from_raw": [
+      "slice.total_byte_size_le_isize_max",
+      "slice.valid_and_initialized_range",
+      "slice.utf8_invariant"
+    ],
+    "uninit_or_assume_init": [
+      "mem.initialized_and_valid"
+    ],
+    "transmute_or_cast": [
+      "transmute.valid_bit_pattern"
+    ],
+    "union_field_access": [
+      "union.active_field_valid"
+    ],
+    "alloc_layout": [
+      "alloc.same_allocator_and_layout"
+    ],
+    "unchecked_arith_or_index": [
+      "value.bounds_or_no_overflow"
+    ],
+    "drop_in_place": [
+      "drop.valid_and_no_double_drop"
+    ],
+    "static_mut": [
+      "static_mut.exclusive_sync"
+    ],
+    "interior_mut_or_sync": [
+      "sync.aliasing_and_race_freedom"
+    ],
+    "simd_or_target_feature": [
+      "target_feature.cpu_support"
+    ],
+    "fn_ptr_call": [
+      "fn_ptr.abi_and_contract"
+    ],
+    "struct_invariant_mutation": [
+      "type_invariant.preserved"
+    ],
+    "unsafe_trait": [
+      "trait.implementor_invariants"
+    ]
+  },
+  "callee_fallback_rules": [
+    {
+      "category": "raw_ptr_arith",
+      "evidence": "Raw pointer arithmetic / offset computation",
+      "intrinsic_contains": ["offset"],
+      "path_contains": ["::offset", "::byte_offset", "::byte_add", "::byte_sub"],
+      "path_suffixes": ["::add", "::sub"],
+      "require_path_contains_any_for_suffix": ["ptr::", "nonnull"],
+      "exclude_path_contains": ["wrapping_", "saturating_", "checked_", "overflowing_", "arith_offset"],
+      "exclude_intrinsic_contains": ["arith_offset"]
+    },
+    {
+      "category": "raw_ptr_unaligned_read",
+      "evidence": "Explicitly unaligned raw pointer memory read (alignment not required)",
+      "intrinsic_exact": ["unaligned_volatile_load"],
+      "path_contains": ["::read_unaligned", "::unaligned_volatile_load"]
+    },
+    {
+      "category": "raw_ptr_unaligned_write",
+      "evidence": "Explicitly unaligned raw pointer memory write (alignment and prior init not required)",
+      "intrinsic_exact": ["unaligned_volatile_store"],
+      "path_contains": ["::write_unaligned", "::unaligned_volatile_store"]
+    },
+    {
+      "category": "raw_ptr_read",
+      "evidence": "Raw pointer memory read or copy",
+      "intrinsic_exact": ["copy", "copy_nonoverlapping", "volatile_load"],
+      "path_contains": ["::read_volatile", "::copy_nonoverlapping"],
+      "path_suffixes": ["::read", "::copy", "::copy_to", "::copy_to_nonoverlapping", "::copy_from", "::copy_from_nonoverlapping", "::as_ref"],
+      "require_path_contains_any_for_suffix": ["ptr::", "nonnull"],
+      "exclude_path_contains": ["unaligned"],
+      "exclude_intrinsic_contains": ["unaligned"]
+    },
+    {
+      "category": "raw_ptr_write",
+      "evidence": "Raw pointer memory write or mutable borrow creation",
+      "intrinsic_exact": ["copy", "copy_nonoverlapping", "write_bytes", "volatile_store", "volatile_set_memory"],
+      "path_contains": ["::write_volatile", "::write_bytes", "::copy_nonoverlapping"],
+      "path_suffixes": ["::write", "::copy", "::copy_to", "::copy_to_nonoverlapping", "::copy_from", "::copy_from_nonoverlapping", "::replace", "::swap", "::as_mut"],
+      "require_path_contains_any_for_suffix": ["ptr::", "nonnull"],
+      "exclude_path_contains": ["unaligned"],
+      "exclude_intrinsic_contains": ["unaligned"]
+    },
+    {
+      "category": "slice_from_raw",
+      "evidence": "Constructs slice/str/CStr from raw pointer or unchecked bytes",
+      "path_contains": ["from_raw_parts", "from_utf8_unchecked", "cstr::from_ptr", "c_str::from_ptr", "from_bytes_with_nul_unchecked", "from_bytes_until_nul"]
+    },
+    {
+      "category": "uninit_or_assume_init",
+      "evidence": "Assumes initialization or reads potentially uninitialized bytes",
+      "intrinsic_exact": ["raw_eq"],
+      "path_contains": ["assume_init", "mem::zeroed", "mem::uninitialized"]
+    },
+    {
+      "category": "transmute_or_cast",
+      "evidence": "Reinterprets bits across types via transmute",
+      "intrinsic_exact": ["transmute", "transmute_unchecked"],
+      "path_contains": ["::transmute"]
+    },
+    {
+      "category": "alloc_layout",
+      "evidence": "Allocator / heap layout or raw ownership reconstruction",
+      "path_contains": ["from_size_align_unchecked", "globalalloc::", "allocator::", "box::from_raw", "boxed::from_raw", "vec::from_raw_parts", "string::from_raw_parts"],
+      "path_suffixes": ["::alloc", "::alloc_zeroed", "::dealloc", "::realloc", "::grow", "::shrink"],
+      "require_path_contains_any_for_suffix": ["alloc::", "allocator"]
+    },
+    {
+      "category": "unchecked_arith_or_index",
+      "evidence": "Unchecked arithmetic, bounds, or value-range invariant",
+      "intrinsic_prefixes": ["unchecked_"],
+      "intrinsic_exact": ["unreachable", "assume", "exact_div"],
+      "path_contains": ["unchecked_", "get_unchecked", "unreachable_unchecked", "assert_unchecked", "new_unchecked", "from_u32_unchecked", "set_len"]
+    },
+    {
+      "category": "drop_in_place",
+      "evidence": "Manual drop of pointed-to or ManuallyDrop value",
+      "path_contains": ["drop_in_place", "manuallydrop::drop", "manually_drop::drop", "manuallydrop::take", "manually_drop::take"]
+    },
+    {
+      "category": "simd_or_target_feature",
+      "evidence": "Architecture-specific or SIMD target-feature intrinsic",
+      "intrinsic_prefixes": ["simd_"],
+      "path_contains": ["core::arch::", "std::arch::", "core_arch::"]
+    },
+    {
+      "category": "interior_mut_or_sync",
+      "evidence": "Interior mutability or atomic memory ordering operation",
+      "path_contains": ["unsafecell::", "syncunsafecell::", "::atomic::"]
+    }
+  ],
+  "ub_operation_rules": [
+    {
+      "rule_id": "C1.1_RawLoad",
+      "family": "F1_DerefAndRef",
+      "hazard_category": "raw_ptr_read",
+      "reference_clauses": [
+        "[safety.unsafe-deref]",
+        "[undefined.dangling]",
+        "[undefined.misaligned.load-store]",
+        "[undefined.validity]",
+        "[undefined.race]"
+      ],
+      "atomic_predicates": [
+        {
+          "id": "ptr_non_null",
+          "desc": "Pointer must be non-null (unless zero-byte read).",
+          "slot_id": "ptr.non_null"
+        },
+        {
+          "id": "ptr_allocated_in_bounds",
+          "desc": "Pointer must be valid for reads of `count * size_of::<T>()` bytes within a single live allocated object (unless zero-byte read).",
+          "slot_id": "ptr.valid_for_reads"
+        },
+        {
+          "id": "ptr_aligned",
+          "desc": "Pointer must be properly aligned for `T`.",
+          "slot_id": "ptr.aligned"
+        },
+        {
+          "id": "mem_initialized",
+          "desc": "Target memory bytes must be initialized (exempted when reading `MaybeUninit<U>`).",
+          "slot_id": "ptr.initialized_value"
+        },
+        {
+          "id": "val_bit_valid",
+          "desc": "Loaded bytes must form a bit-valid value of type `T`.",
+          "slot_id": "ptr.initialized_value"
+        },
+        {
+          "id": "alias_no_racing_write",
+          "desc": "No conflicting mutable reference or concurrent unsynchronized write during read.",
+          "slot_id": "ptr.aliasing_and_lifetime"
+        }
+      ],
+      "match_pattern": "Copy(*ptr) / Move(*ptr) / Discriminant(*ptr) (excluding BoxDerefTransmute), or aligned read callee (`ptr::read`, `read_volatile`, `copy*` src)",
+      "requires": [
+        "size_of::<T>() == 0 || (NonNull(ptr) && AllocatedInBounds(ptr, T, count))",
+        "Aligned(ptr, T)",
+        "Initialized(ptr, T, count) && BitValid(ptr, T) (unless T is MaybeUninit)",
+        "No concurrent unsynchronized write or conflicting &mut during read"
+      ],
+      "exemptions": [
+        "Zero-sized read (`size_of::<T>() == 0` or `count == 0`) accesses 0 bytes; dangling non-null aligned pointer is permitted (`[undefined.dangling.zero-size]`).",
+        "Reading into `MaybeUninit<U>` exempts initialization and bit-validity on `U`.",
+        "Bytewise copies (`ptr::copy`, `ptr::copy_nonoverlapping`) operate on untyped bytes and do not require `src` to hold an initialized or bit-valid `T`."
+      ],
+      "transition": ["Produces initialized value of type T in destination local (if ptr::read on !Copy, logical ownership transfers out of *ptr)"],
+      "modifies": ["destination local"],
+      "exits": {
+        "normal": "Returns loaded value of type T.",
+        "unwind": "Does not unwind.",
+        "can_unwind_by_default": false
+      },
+      "default_slots": [
+        "ptr.non_null",
+        "ptr.valid_for_reads",
+        "ptr.aligned",
+        "ptr.initialized_value",
+        "ptr.aliasing_and_lifetime",
+        "ptr.zst_or_zero_len_exemption"
+      ]
+    },
+    {
+      "rule_id": "C1.2_RawStore",
+      "family": "F1_DerefAndRef",
+      "hazard_category": "raw_ptr_write",
+      "reference_clauses": [
+        "[safety.unsafe-deref]",
+        "[undefined.dangling]",
+        "[undefined.misaligned.load-store]",
+        "[undefined.immutable]",
+        "[undefined.race]"
+      ],
+      "atomic_predicates": [
+        {
+          "id": "ptr_non_null",
+          "desc": "Destination pointer must be non-null (unless zero-byte write).",
+          "slot_id": "ptr.non_null"
+        },
+        {
+          "id": "ptr_allocated_in_bounds",
+          "desc": "Destination pointer must be valid for writes of `count * size_of::<T>()` bytes within a single live allocated object (unless zero-byte write).",
+          "slot_id": "ptr.valid_for_writes"
+        },
+        {
+          "id": "ptr_aligned",
+          "desc": "Destination pointer must be properly aligned for `T`.",
+          "slot_id": "ptr.aligned"
+        },
+        {
+          "id": "ptr_writable_provenance",
+          "desc": "Target memory must have writable provenance (not derived from immutable `&T` without `UnsafeCell`).",
+          "slot_id": "ptr.valid_for_writes"
+        },
+        {
+          "id": "alias_no_conflict",
+          "desc": "No conflicting active references or concurrent data races during write.",
+          "slot_id": "ptr.aliasing_and_lifetime"
+        }
+      ],
+      "match_pattern": "LHS *ptr = val (excluding BoxDerefTransmute), or aligned write callee (`ptr::write`, `write_volatile`, `write_bytes`, `copy*` dst)",
+      "requires": [
+        "size_of::<T>() == 0 || (NonNull(ptr) && AllocatedInBounds(ptr, T, count))",
+        "Aligned(ptr, T)",
+        "Writable provenance: memory must not be immutable or derived from shared &T without UnsafeCell (`[undefined.immutable]`)",
+        "No conflicting active references or concurrent data races during write"
+      ],
+      "exemptions": [
+        "Does NOT require prior initialization of `*ptr` (`ptr.initialized_value` omitted for overwrite/write).",
+        "Zero-byte write (`size_of::<T>() == 0` or `count == 0`) is NOT a mutation (`[undefined.immutable]`)."
+      ],
+      "transition": ["Establish Initialized(ptr, T, count)", "Establish BitValid(ptr, T)"],
+      "modifies": ["memory[ptr .. ptr + count * size_of::<T>()]"],
+      "exits": {
+        "normal": "Writes value to destination memory.",
+        "unwind": "Primitive store does not unwind (prior drop of old `*ptr` is modeled separately via C4.1_DropInPlace).",
+        "can_unwind_by_default": false
+      },
+      "default_slots": [
+        "ptr.non_null",
+        "ptr.valid_for_writes",
+        "ptr.aligned",
+        "ptr.aliasing_and_lifetime",
+        "ptr.zst_or_zero_len_exemption"
+      ]
+    },
+    {
+      "rule_id": "C1.3_UnalignedLoadStore",
+      "family": "F1_DerefAndRef",
+      "hazard_category": "raw_ptr_unaligned_read",
+      "reference_clauses": [
+        "[undefined.dangling]",
+        "[undefined.misaligned.load-store]",
+        "[undefined.validity]"
+      ],
+      "atomic_predicates": [
+        {
+          "id": "ptr_non_null",
+          "desc": "Pointer must be non-null (unless zero-byte transfer).",
+          "slot_id": "ptr.non_null"
+        },
+        {
+          "id": "ptr_allocated_in_bounds",
+          "desc": "Pointer must be valid for reads/writes of `size_of::<T>()` bytes within a single live allocated object (alignment NOT required).",
+          "slot_id": "ptr.valid_for_reads"
+        },
+        {
+          "id": "mem_initialized",
+          "desc": "For loads, pointed-to bytes must be initialized (omitted for unaligned writes or `MaybeUninit`).",
+          "slot_id": "ptr.initialized_value"
+        },
+        {
+          "id": "val_bit_valid",
+          "desc": "For loads, bytes must form a bit-valid value of `T` (omitted for unaligned writes or `MaybeUninit`).",
+          "slot_id": "ptr.initialized_value"
+        },
+        {
+          "id": "alias_no_conflict",
+          "desc": "Access must obey Rust aliasing and race-freedom rules.",
+          "slot_id": "ptr.aliasing_and_lifetime"
+        }
+      ],
+      "match_pattern": "`ptr::read_unaligned`, `ptr::write_unaligned`, `unaligned_volatile_load`, `unaligned_volatile_store`",
+      "requires": [
+        "size_of::<T>() == 0 || (NonNull(ptr) && AllocatedInBounds(ptr, T, 1))",
+        "For loads: Initialized(ptr, T, 1) && BitValid(ptr, T) (unless MaybeUninit)",
+        "Obey read/write aliasing and race-freedom rules"
+      ],
+      "exemptions": [
+        "Alignment (`Aligned(ptr, T)`) is EXPLICITLY NOT REQUIRED (effective alignment is 1 byte).",
+        "For unaligned writes, prior initialization of `*ptr` is NOT required.",
+        "Zero-sized types access 0 bytes."
+      ],
+      "transition": ["For unaligned write: Establish Initialized(ptr, T, 1) and BitValid(ptr, T)"],
+      "modifies": ["destination local (load) or memory[ptr .. ptr + size_of::<T>()] (store)"],
+      "exits": {
+        "normal": "Completes unaligned memory transfer.",
+        "unwind": "Does not unwind.",
+        "can_unwind_by_default": false
+      },
+      "default_slots": [
+        "ptr.non_null",
+        "ptr.valid_for_reads",
+        "ptr.initialized_value",
+        "ptr.aliasing_and_lifetime",
+        "ptr.zst_or_zero_len_exemption"
+      ]
+    },
+    {
+      "rule_id": "C1.4_PtrToSharedRef",
+      "family": "F1_DerefAndRef",
+      "hazard_category": "raw_ptr_read",
+      "reference_clauses": [
+        "[safety.unsafe-deref]",
+        "[undefined.validity.reference-box]",
+        "[undefined.dangling]",
+        "[undefined.immutable]"
+      ],
+      "atomic_predicates": [
+        {
+          "id": "ptr_non_null",
+          "desc": "Pointer must be strictly non-null, EVEN when `size_of::<T>() == 0`.",
+          "slot_id": "ptr.non_null"
+        },
+        {
+          "id": "ptr_allocated_in_bounds",
+          "desc": "If `size_of::<T>() > 0`, pointer must be valid for reads within a single live allocated object for lifetime `'a`.",
+          "slot_id": "ptr.valid_for_reads"
+        },
+        {
+          "id": "ptr_aligned",
+          "desc": "Pointer must be properly aligned for `T` (even for ZST).",
+          "slot_id": "ptr.aligned"
+        },
+        {
+          "id": "mem_initialized",
+          "desc": "Pointed-to memory must be initialized (exempted for `MaybeUninit<U>`).",
+          "slot_id": "ptr.initialized_value"
+        },
+        {
+          "id": "val_bit_valid",
+          "desc": "Pointed-to value must satisfy bit-validity invariants of `T`.",
+          "slot_id": "ptr.initialized_value"
+        },
+        {
+          "id": "alias_immutable_for_lifetime",
+          "desc": "Pointed-to bytes must not be mutated through any pointer/reference for the entire lifetime `'a`.",
+          "slot_id": "ptr.aliasing_and_lifetime"
+        }
+      ],
+      "match_pattern": "`Rvalue::Ref(Shared, *ptr)` where pointee T does not directly contain `UnsafeCell`, or `ptr::as_ref` / `NonNull::as_ref`",
+      "requires": [
+        "NonNull(ptr) (even when size_of::<T>() == 0)",
+        "Aligned(ptr, T)",
+        "size_of::<T>() == 0 || AllocatedInBounds(ptr, T, 1)",
+        "Initialized(ptr, T, 1) && BitValid(ptr, T) (unless T is MaybeUninit)",
+        "Pointee memory must NOT be mutated for the entire reference lifetime 'a"
+      ],
+      "exemptions": [
+        "If `size_of::<T>() == 0`, `ptr` may be dangling (unallocated), but MUST STILL be non-null and aligned (`NonNull::dangling()`)."
+      ],
+      "transition": ["Freeze memory[ptr .. ptr + size_of::<T>()] for lifetime 'a"],
+      "modifies": ["destination reference local"],
+      "exits": {
+        "normal": "Produces valid shared reference &'a T.",
+        "unwind": "Does not unwind.",
+        "can_unwind_by_default": false
+      },
+      "default_slots": [
+        "ptr.non_null",
+        "ptr.valid_for_reads",
+        "ptr.aligned",
+        "ptr.initialized_value",
+        "ptr.aliasing_and_lifetime",
+        "ptr.zst_or_zero_len_exemption"
+      ]
+    },
+    {
+      "rule_id": "C1.5_PtrToCellRef",
+      "family": "F1_DerefAndRef",
+      "hazard_category": "ptr_to_cell_ref",
+      "reference_clauses": [
+        "[undefined.validity.reference-box]",
+        "[undefined.immutable]",
+        "[undefined.race]"
+      ],
+      "atomic_predicates": [
+        {
+          "id": "ptr_non_null",
+          "desc": "Pointer must be strictly non-null (even for ZST).",
+          "slot_id": "ptr.non_null"
+        },
+        {
+          "id": "ptr_allocated_in_bounds",
+          "desc": "If `size_of::<T>() > 0`, pointer must lie within a single live allocated object for lifetime `'a`.",
+          "slot_id": "ptr.valid_for_reads"
+        },
+        {
+          "id": "ptr_aligned",
+          "desc": "Pointer must be aligned for the cell/atomic type `T` (note atomic alignment may exceed integer alignment).",
+          "slot_id": "ptr.aligned"
+        },
+        {
+          "id": "alias_sync_no_data_race",
+          "desc": "Concurrent accesses during lifetime `'a` must obey atomic/interior-mutability synchronization with no data races or conflicting `&mut`.",
+          "slot_id": "sync.aliasing_and_race_freedom"
+        }
+      ],
+      "match_pattern": "`Rvalue::Ref(Shared, *ptr)` where pointee directly contains `UnsafeCell` (e.g. `UnsafeCell<T>`, `Atomic*`, `Cell<T>`), or `Atomic*::from_ptr`",
+      "requires": [
+        "NonNull(ptr) (even when size_of::<T>() == 0)",
+        "Aligned(ptr, T) (note: atomic alignment may exceed underlying integer alignment on some targets)",
+        "size_of::<T>() == 0 || AllocatedInBounds(ptr, T, 1)",
+        "Concurrent accesses during lifetime 'a must obey atomic/interior-mutability synchronization with no data races or conflicting &mut"
+      ],
+      "exemptions": [
+        "Pointee contains `UnsafeCell`: shared-reference immutability during `'a` is exempted (`[undefined.immutable]`).",
+        "Immediate `Freeze` value initialization is exempted when raw/atomic cell access manages initialization.",
+        "ZST permits dangling non-null aligned pointer."
+      ],
+      "transition": ["Creates interior-mutable shared borrow &'a T for lifetime 'a"],
+      "modifies": ["destination reference local"],
+      "exits": {
+        "normal": "Produces shared reference to interior-mutable cell/atomic.",
+        "unwind": "Does not unwind.",
+        "can_unwind_by_default": false
+      },
+      "default_slots": [
+        "ptr.non_null",
+        "ptr.valid_for_reads",
+        "ptr.aligned",
+        "sync.aliasing_and_race_freedom",
+        "ptr.zst_or_zero_len_exemption"
+      ]
+    },
+    {
+      "rule_id": "C1.6_PtrToMutRef",
+      "family": "F1_DerefAndRef",
+      "hazard_category": "raw_ptr_write",
+      "reference_clauses": [
+        "[safety.unsafe-deref]",
+        "[undefined.validity.reference-box]",
+        "[undefined.dangling]"
+      ],
+      "atomic_predicates": [
+        {
+          "id": "ptr_non_null",
+          "desc": "Pointer must be strictly non-null (even for ZST).",
+          "slot_id": "ptr.non_null"
+        },
+        {
+          "id": "ptr_allocated_in_bounds",
+          "desc": "If `size_of::<T>() > 0`, pointer must be valid for reads and writes within a single live allocated object for lifetime `'a`.",
+          "slot_id": "ptr.valid_for_writes"
+        },
+        {
+          "id": "ptr_aligned",
+          "desc": "Pointer must be properly aligned for `T` (even for ZST).",
+          "slot_id": "ptr.aligned"
+        },
+        {
+          "id": "mem_initialized",
+          "desc": "Pointed-to memory must be initialized (exempted for `MaybeUninit<U>`).",
+          "slot_id": "ptr.initialized_value"
+        },
+        {
+          "id": "val_bit_valid",
+          "desc": "Pointed-to value must satisfy bit-validity invariants of `T` (exempted for `MaybeUninit<U>`).",
+          "slot_id": "ptr.initialized_value"
+        },
+        {
+          "id": "alias_exclusive_mut",
+          "desc": "Strict exclusive access for entire lifetime `'a` (no other live reads/writes, with NO `UnsafeCell` exception).",
+          "slot_id": "ptr.aliasing_and_lifetime"
+        }
+      ],
+      "match_pattern": "`Rvalue::Ref(Mut, *ptr)`, `ptr::as_mut`, or `NonNull::as_mut`",
+      "requires": [
+        "NonNull(ptr) (even when size_of::<T>() == 0)",
+        "Aligned(ptr, T)",
+        "size_of::<T>() == 0 || AllocatedInBounds(ptr, T, 1)",
+        "Initialized(ptr, T, 1) && BitValid(ptr, T) (unless T is MaybeUninit)",
+        "Strict exclusive access for entire lifetime 'a (NO UnsafeCell exception for &mut)"
+      ],
+      "exemptions": [
+        "`MaybeUninit<U>` pointee exempts initialization and bit-validity of inner `U`.",
+        "ZST permits dangling non-null aligned pointer."
+      ],
+      "transition": ["Claims exclusive read/write borrow over memory[ptr .. ptr + size_of::<T>()] for lifetime 'a"],
+      "modifies": ["destination mutable reference local; pointee may be mutated through &'a mut T"],
+      "exits": {
+        "normal": "Produces unique mutable reference &'a mut T.",
+        "unwind": "Does not unwind.",
+        "can_unwind_by_default": false
+      },
+      "default_slots": [
+        "ptr.non_null",
+        "ptr.valid_for_writes",
+        "ptr.aligned",
+        "ptr.initialized_value",
+        "ptr.aliasing_and_lifetime",
+        "ptr.zst_or_zero_len_exemption"
+      ]
+    },
+    {
+      "rule_id": "C2.1_InBoundsOffset",
+      "family": "F2_PtrArithAndMeta",
+      "hazard_category": "raw_ptr_arith",
+      "reference_clauses": [
+        "[undefined.place-projection]",
+        "[undefined.misaligned.raw]"
+      ],
+      "atomic_predicates": [
+        {
+          "id": "offset_in_bounds_same_alloc",
+          "desc": "If byte offset != 0, both starting and resulting pointers must be within or one byte past the end of the same live allocated object.",
+          "slot_id": "ptr_arith.same_allocated_object"
+        },
+        {
+          "id": "offset_fits_isize",
+          "desc": "Computed byte offset must fit in `isize` and not wrap around the address space.",
+          "slot_id": "ptr_arith.isize_overflow"
+        }
+      ],
+      "match_pattern": "`ptr::{offset, add, sub, byte_offset, byte_add, byte_sub}` (excluding `wrapping_*`/`arith_offset`), or `&raw const/mut (*ptr).field` / `(*ptr)[idx]` with non-zero byte offset",
+      "requires": [
+        "byte_offset == 0 || (ptr and ptr + byte_offset lie within or one byte past the end of the same live allocated object)",
+        "Computed byte offset fits in `isize` and does not wrap around the address space"
+      ],
+      "exemptions": [
+        "Zero byte offset (`count == 0`, `size_of::<T>() == 0`, or 0-offset field `&raw const (*ptr).first_field`) is ALWAYS safe even on null or dangling pointers.",
+        "Alignment and initialization of the pointee are NOT required (`[undefined.misaligned.raw]`)."
+      ],
+      "transition": ["Preserves allocation provenance while shifting pointer offset"],
+      "modifies": ["destination pointer local"],
+      "exits": {
+        "normal": "Produces offset raw pointer.",
+        "unwind": "Does not unwind.",
+        "can_unwind_by_default": false
+      },
+      "default_slots": [
+        "ptr_arith.same_allocated_object",
+        "ptr_arith.isize_overflow"
+      ]
+    },
+    {
+      "rule_id": "C2.2_PtrDiff",
+      "family": "F2_PtrArithAndMeta",
+      "hazard_category": "raw_ptr_arith",
+      "reference_clauses": [
+        "[undefined.place-projection]"
+      ],
+      "atomic_predicates": [
+        {
+          "id": "diff_same_alloc_in_bounds",
+          "desc": "Unless `p1 == p2`, both pointers must derive from and lie within (or one byte past) the same live allocated object.",
+          "slot_id": "ptr_arith.same_allocated_object"
+        },
+        {
+          "id": "diff_non_zst_divisible_fits_isize",
+          "desc": "`size_of::<T>() > 0`, byte distance is an exact multiple of `size_of::<T>()` fitting in `isize` (and `p1 >= p2` for unsigned variants).",
+          "slot_id": "value.bounds_or_no_overflow"
+        }
+      ],
+      "match_pattern": "`ptr::{offset_from, offset_from_unsigned, byte_offset_from, sub_ptr}`",
+      "requires": [
+        "size_of::<T>() > 0 (panics on ZST)",
+        "(p1 == p2) || (p1 and p2 are derived from and in-bounds/one-past-end of the same allocated object)",
+        "Byte distance is an exact multiple of `size_of::<T>()` and fits in `isize` (plus p1 >= p2 for unsigned variants)"
+      ],
+      "exemptions": [
+        "When `p1 == p2` (identical address), `offset_from` is valid even for null, dangling, or unallocated pointers.",
+        "Alignment and initialization of pointees are NOT required."
+      ],
+      "transition": ["Pure provenance/address distance computation"],
+      "modifies": ["destination scalar local"],
+      "exits": {
+        "normal": "Returns signed/unsigned element distance.",
+        "unwind": "Panics if `size_of::<T>() == 0`.",
+        "can_unwind_by_default": false
+      },
+      "default_slots": [
+        "ptr_arith.same_allocated_object",
+        "value.bounds_or_no_overflow"
+      ]
+    },
+    {
+      "rule_id": "C2.3_WidePtrMeta",
+      "family": "F2_PtrArithAndMeta",
+      "hazard_category": "slice_from_raw",
+      "reference_clauses": [
+        "[undefined.validity.wide]",
+        "[undefined.validity.reference-box]",
+        "[undefined.validity.str]"
+      ],
+      "atomic_predicates": [
+        {
+          "id": "slice_byte_len_le_isize_max",
+          "desc": "Total byte size `len * size_of::<T>()` must be `<= isize::MAX` without address wraparound.",
+          "slot_id": "slice.total_byte_size_le_isize_max"
+        },
+        {
+          "id": "slice_valid_initialized_range",
+          "desc": "Data pointer must be non-null, aligned, and valid for `len` initialized `T` elements within one allocated object for the returned lifetime (with `len == 0`/ZST dangling exemption).",
+          "slot_id": "slice.valid_and_initialized_range"
+        }
+      ],
+      "match_pattern": "`slice::from_raw_parts*`, `str::from_utf8_unchecked*`, `CStr::from_ptr`, `CStr::from_bytes_with_nul_unchecked`, `ptr::from_raw_parts*`, or wide `dyn Trait` pointer cast",
+      "requires": [
+        "Total byte length `len * size_of::<T>() <= isize::MAX` without address wraparound",
+        "For `&[T]`/`&mut [T]`: NonNull(data), Aligned(data, T), valid single allocation of `len` initialized `T`s, aliasing discipline for 'a",
+        "For `dyn Trait` wide pointers: vtable metadata must be a valid compiler-generated vtable (`[undefined.validity.wide]`)",
+        "For `&str`/`&CStr`: valid UTF-8 / NUL-terminated invariant within one allocated object"
+      ],
+      "exemptions": [
+        "Raw `*const [T]` (`ptr::slice_from_raw_parts`) does NOT require `data` to be non-null, aligned, or in-bounds until dereferenced.",
+        "`slice::from_raw_parts` allows a dangling non-null aligned pointer when `len == 0` or `size_of::<T>() == 0`."
+      ],
+      "transition": ["Borrows slice/str range [data .. data + len * size_of::<T>()] for lifetime 'a"],
+      "modifies": ["destination wide pointer / slice reference local"],
+      "exits": {
+        "normal": "Returns constructed wide pointer or slice/str/CStr reference.",
+        "unwind": "Does not unwind.",
+        "can_unwind_by_default": false
+      },
+      "default_slots": [
+        "slice.total_byte_size_le_isize_max",
+        "slice.valid_and_initialized_range"
+      ]
+    },
+    {
+      "rule_id": "C3.1_TransmuteAndValidity",
+      "family": "F3_ValidityAndCast",
+      "hazard_category": "transmute_or_cast",
+      "reference_clauses": [
+        "[undefined.validity]",
+        "[undefined.validity.scalar]",
+        "[undefined.validity.enum]",
+        "[undefined.validity.fn-ptr]",
+        "[undefined.validity.undef]"
+      ],
+      "atomic_predicates": [
+        {
+          "id": "no_uninit_padding_read",
+          "desc": "All bytes read by non-padding fields of destination type `U` must be initialized.",
+          "slot_id": "transmute.valid_bit_pattern"
+        },
+        {
+          "id": "val_bit_valid",
+          "desc": "Source bit pattern must satisfy all bit-level validity invariants of destination type `U`.",
+          "slot_id": "transmute.valid_bit_pattern"
+        }
+      ],
+      "match_pattern": "`CastKind::Transmute` (excluding safe NonNull/NonZero/ptr-addr lowering), `mem::transmute*`, `MaybeUninit::assume_init*`, `mem::zeroed`, `char::from_u32_unchecked`, `NonNull/NonZero::new_unchecked`",
+      "requires": [
+        "All bytes read by destination type U must be initialized (no uninit/padding bytes mapped into non-padding fields of U)",
+        "Bit pattern must satisfy U's type validity invariant (`bool in {0,1}`, valid `char`, `NonZero != 0`, valid enum discriminant, non-null ref/fn-ptr/Box)"
+      ],
+      "exemptions": [
+        "If destination U is `MaybeUninit<V>`, uninitialized bytes and arbitrary bit patterns are permitted (`[undefined.validity.undef]`).",
+        "If destination U is an unrestricted integer/float/raw-ptr and source has no uninit padding, every initialized bit pattern is valid at runtime (subject to C3.3 in const-eval)."
+      ],
+      "transition": ["Reinterprets bit representation into destination type U"],
+      "modifies": ["destination local"],
+      "exits": {
+        "normal": "Produces value of destination type U.",
+        "unwind": "Does not unwind.",
+        "can_unwind_by_default": false
+      },
+      "default_slots": [
+        "transmute.valid_bit_pattern"
+      ]
+    },
+    {
+      "rule_id": "C3.2_UnionFieldRead",
+      "family": "F3_ValidityAndCast",
+      "hazard_category": "union_field_access",
+      "reference_clauses": [
+        "[safety.unsafe-union-access]",
+        "[undefined.validity.union]",
+        "[undefined.validity.undef]"
+      ],
+      "atomic_predicates": [
+        {
+          "id": "union_field_initialized_and_valid",
+          "desc": "Bytes of the accessed union field must currently be initialized and form a valid value of that field's type.",
+          "slot_id": "union.active_field_valid"
+        }
+      ],
+      "match_pattern": "Reading or borrowing a field of a `union` ADT (`place_union_field` in Use / Ref / CopyForDeref / Call arg)",
+      "requires": [
+        "The bytes of the accessed union field must currently be initialized and form a valid value of that field's type"
+      ],
+      "exemptions": [
+        "Reading a `MaybeUninit<V>` union field does not trigger validity UB on uninitialized bytes.",
+        "Writing to a `Copy` union field is safe (`[unsafe.block.union-field]`)."
+      ],
+      "transition": ["Reads or borrows union field bytes under the target field type"],
+      "modifies": ["destination local"],
+      "exits": {
+        "normal": "Returns union field value or reference.",
+        "unwind": "Does not unwind.",
+        "can_unwind_by_default": false
+      },
+      "default_slots": [
+        "union.active_field_valid"
+      ]
+    },
+    {
+      "rule_id": "C3.3_ConstProvenance",
+      "family": "F3_ValidityAndCast",
+      "hazard_category": "const_fn",
+      "reference_clauses": [
+        "[undefined.validity.const-provenance]"
+      ],
+      "atomic_predicates": [
+        {
+          "id": "ctfe_no_ptr_provenance_in_scalar",
+          "desc": "During compile-time evaluation (CTFE), integer/float/bool scalar values must not contain pointer provenance bytes.",
+          "slot_id": "const_eval.provenance_and_ctfe"
+        }
+      ],
+      "match_pattern": "`const fn` / `const unsafe fn` performing raw load, transmute, or union field read into integer/float/bool scalar bytes",
+      "requires": [
+        "During compile-time evaluation (CTFE), integer/float/bool scalar values must NOT contain pointer provenance bytes (`[undefined.validity.const-provenance]`)"
+      ],
+      "exemptions": [
+        "Does not apply at runtime when the function is not evaluated in a `const` context, or when bytes remain wrapped in `MaybeUninit<u8>`."
+      ],
+      "transition": ["Enforces provenance-free scalar representation in CTFE"],
+      "modifies": ["CTFE validity constraint"],
+      "exits": {
+        "normal": "Succeeds in const-eval when bytes carry no pointer provenance.",
+        "unwind": "Compile-time evaluation error if provenance bytes are read as scalar integers.",
+        "can_unwind_by_default": false
+      },
+      "default_slots": [
+        "const_eval.provenance_and_ctfe"
+      ]
+    },
+    {
+      "rule_id": "C4.1_DropInPlace",
+      "family": "F4_DropAndAlloc",
+      "hazard_category": "drop_in_place",
+      "reference_clauses": [
+        "[undefined.dangling]",
+        "[undefined.validity]"
+      ],
+      "atomic_predicates": [
+        {
+          "id": "drop_valid_aligned_once_and_pinned",
+          "desc": "Pointee must be aligned (even for ZST with Drop), valid for reads/writes, initialized, respect Pin drop guarantees, and never be dropped/used again unless re-initialized.",
+          "slot_id": "drop.valid_and_no_double_drop"
+        }
+      ],
+      "match_pattern": "`TerminatorKind::Drop` on raw-deref place (when `needs_drop`), `ptr::drop_in_place`, `ManuallyDrop::drop`, `ManuallyDrop::take`",
+      "requires": [
+        "Pointee must be aligned (even for ZST if `T` implements `Drop`), valid for reads & writes, and hold an initialized valid value of `T`",
+        "Value must not be used or dropped again afterward unless re-initialized (no double-drop)",
+        "Must uphold `Pin` structural drop invariants if pointee was pinned"
+      ],
+      "exemptions": [
+        "If `!T::needs_drop()` (trivial drop), `drop_in_place` is a no-op (still check when `T` is generic)."
+      ],
+      "transition": ["Invalidate Initialized(ptr, T, 1)", "Pointee transitions to logically dropped/uninitialized state"],
+      "modifies": ["memory[ptr .. ptr + size_of::<T>()] and arbitrary state mutated by T::drop"],
+      "exits": {
+        "normal": "Destructor completes; pointee becomes logically uninitialized.",
+        "unwind": "May unwind if `T::drop` panics; callers must maintain drop-safe invariants on unwind.",
+        "can_unwind_by_default": true
+      },
+      "default_slots": [
+        "drop.valid_and_no_double_drop"
+      ]
+    },
+    {
+      "rule_id": "C4.2_AllocLifecycle",
+      "family": "F4_DropAndAlloc",
+      "hazard_category": "alloc_layout",
+      "reference_clauses": [
+        "[undefined.allocator]",
+        "[undefined.dangling]"
+      ],
+      "atomic_predicates": [
+        {
+          "id": "alloc_same_allocator_and_valid_layout",
+          "desc": "`alloc` requires `layout.size() > 0`; `from_size_align_unchecked` requires power-of-two align and rounded size <= `isize::MAX`; `dealloc`/`realloc`/`from_raw*` require matching allocator and `Layout`.",
+          "slot_id": "alloc.same_allocator_and_layout"
+        },
+        {
+          "id": "alloc_exclusive_live_ownership",
+          "desc": "Pointer must denote a currently live allocation transferred exclusively without double-free or use-after-free.",
+          "slot_id": "mem.ownership_and_liveness"
+        }
+      ],
+      "match_pattern": "`GlobalAlloc::{alloc, alloc_zeroed, dealloc, realloc}`, `Allocator::*`, `Layout::from_size_align_unchecked`, `Box/Rc/Arc::from_raw`, `Vec/String::from_raw_parts*`",
+      "requires": [
+        "`alloc`/`alloc_zeroed` requires `layout.size() > 0` (`[undefined.allocator]`)",
+        "`from_size_align_unchecked` requires power-of-two `align > 0` and rounded size `<= isize::MAX`",
+        "`dealloc`/`realloc`/`from_raw*` requires a currently live block from the same allocator with matching `Layout` and exclusive ownership transfer (no double-free)"
+      ],
+      "exemptions": [
+        "`Box::from_raw` on a ZST (`size_of::<T>() == 0`) accepts `NonNull::dangling().as_ptr()` without heap allocation."
+      ],
+      "transition": ["Transfers or terminates heap allocation ownership (`Alive` -> freed or raw -> owned ADT)"],
+      "modifies": ["heap allocator state / ownership tracking"],
+      "exits": {
+        "normal": "Completes allocation, deallocation, or ownership reconstruction.",
+        "unwind": "Raw allocator calls do not unwind.",
+        "can_unwind_by_default": false
+      },
+      "default_slots": [
+        "alloc.same_allocator_and_layout",
+        "mem.ownership_and_liveness"
+      ]
+    },
+    {
+      "rule_id": "C5.1_StaticMutAccess",
+      "family": "F5_StaticAndSync",
+      "hazard_category": "static_mut",
+      "reference_clauses": [
+        "[safety.unsafe-static]",
+        "[undefined.race]",
+        "[undefined.validity.reference-box]"
+      ],
+      "atomic_predicates": [
+        {
+          "id": "static_mut_no_race_or_alias_ref",
+          "desc": "No concurrent threads or re-entrant call frames may race on or hold conflicting `&`/`&mut` references to the `static mut`.",
+          "slot_id": "static_mut.exclusive_sync"
+        }
+      ],
+      "match_pattern": "`Operand::Constant` resolving to pure Rust `static mut` (foreign `extern static` is excluded as out-of-Miri-scope)",
+      "requires": [
+        "No concurrent threads or re-entrant frames may access or create aliasing `&`/`&mut` references to the `static mut`"
+      ],
+      "exemptions": [
+        "Taking a raw pointer `&raw const STATIC` / `&raw mut STATIC` without dereferencing does not itself create an aliasing reference (`[undefined.misaligned.raw]`)."
+      ],
+      "transition": ["Accesses or mutates global `static mut` storage"],
+      "modifies": ["global `static mut` storage"],
+      "exits": {
+        "normal": "Completes mutable static access.",
+        "unwind": "Does not unwind.",
+        "can_unwind_by_default": false
+      },
+      "default_slots": [
+        "static_mut.exclusive_sync"
+      ]
+    },
+    {
+      "rule_id": "C6.1_UncheckedIntrinsic",
+      "family": "F6_IntrinsicsAndAbi",
+      "hazard_category": "unchecked_arith_or_index",
+      "reference_clauses": [
+        "[undefined.unreachable]"
+      ],
+      "atomic_predicates": [
+        {
+          "id": "assume_or_arith_bounds_hold",
+          "desc": "Assumed predicate holds (`cond == true`), `unreachable_unchecked` is never reached, and unchecked arithmetic/shifts/indices do not overflow, divide by zero, or go out of bounds.",
+          "slot_id": "value.bounds_or_no_overflow"
+        }
+      ],
+      "match_pattern": "`NonDivergingIntrinsic::Assume`, `unreachable_unchecked`, `assert_unchecked`, `unchecked_*` arithmetic, `exact_div`, `get_unchecked*`",
+      "requires": [
+        "`assume(cond)` / `assert_unchecked(cond)` requires `cond == true`",
+        "`unreachable_unchecked` requires control flow never reaches this site (`[undefined.unreachable]`)",
+        "Unchecked arithmetic/shifts/indices require no overflow, non-zero divisor, exact divisibility/shift where applicable, and in-bounds index"
+      ],
+      "exemptions": [],
+      "transition": ["Establishes optimizer path assumption `cond` (or diverges on unreachable)"],
+      "modifies": ["destination scalar/slice local or optimizer path facts"],
+      "exits": {
+        "normal": "Continues under assumed invariant (unreachable never returns).",
+        "unwind": "Does not unwind.",
+        "can_unwind_by_default": false
+      },
+      "default_slots": [
+        "value.bounds_or_no_overflow"
+      ]
+    },
+    {
+      "rule_id": "C6.2_TargetFeatureAndFnPtrAbi",
+      "family": "F6_IntrinsicsAndAbi",
+      "hazard_category": "simd_or_target_feature",
+      "reference_clauses": [
+        "[safety.unsafe-target-feature-call]",
+        "[undefined.call]"
+      ],
+      "atomic_predicates": [
+        {
+          "id": "target_feature_enabled",
+          "desc": "Executing target/CPU must support all required `#[target_feature]` capabilities before invoking this function (checked natively by Miri `check_fn_target_features`).",
+          "slot_id": "target_feature.cpu_support"
+        },
+        {
+          "id": "fn_ptr_abi_and_contract",
+          "desc": "Indirect `unsafe fn` pointer must match declared ABI, signature layout, unwind compatibility, and target safety preconditions (checked natively by Miri call ABI validation).",
+          "slot_id": "fn_ptr.abi_and_contract"
+        }
+      ],
+      "match_pattern": "Pure Rust `#[target_feature]` on root fn or callee mismatch, or indirect `unsafe fn` pointer call (foreign FFI and `asm!` are excluded as out-of-Miri-scope)",
+      "requires": [
+        "For `#[target_feature]`: executing CPU/target must support all required target features (`[safety.unsafe-target-feature-call]`)",
+        "For indirect `unsafe fn` pointer: ABI, parameter/return layout, unwind behavior, and callee safety contract must match (`[undefined.call]`)"
+      ],
+      "exemptions": [
+        "Target features already statically enabled on the compilation target or caller's `#[target_feature]` are satisfied for that call site."
+      ],
+      "transition": ["Invokes target-feature function or indirect `unsafe fn` pointer"],
+      "modifies": ["state modified by target-feature / indirect callee"],
+      "exits": {
+        "normal": "Returns per declared ABI and target function semantics.",
+        "unwind": "Unwinding across a non-unwind ABI boundary is immediate UB (`[undefined.call]`).",
+        "can_unwind_by_default": false
+      },
+      "default_slots": [
+        "target_feature.cpu_support",
+        "fn_ptr.abi_and_contract"
+      ]
+    },
+    {
+      "rule_id": "C7.1_TypeSafetyInvariant",
+      "family": "F7_TypeAndTraitInvariants",
+      "hazard_category": "struct_invariant_mutation",
+      "reference_clauses": [
+        "[safety.unsafe-fn]",
+        "[unsafe.fn]"
+      ],
+      "atomic_predicates": [
+        {
+          "id": "type_safety_invariant_upheld",
+          "desc": "Caller must establish or preserve the type's representation safety invariant `I(Self)` so subsequent safe consumers and `Drop` cannot trigger UB.",
+          "slot_id": "type_invariant.preserved"
+        }
+      ],
+      "match_pattern": "Any Miri-testable unsafe fn with a MIR body producing 0 direct UB obligations (type/module safety invariant, e.g. set_len, new_unchecked, as_mut_vec, Pin::new_unchecked), or explicit invariant-mutating callee",
+      "requires": [
+        "Caller must establish or preserve the type's representation safety invariant `I(Self)` (e.g. `len <= cap`, initialized range, UTF-8, `Pin` structural guarantee) so safe consumers and `Drop` cannot trigger UB"
+      ],
+      "exemptions": [
+        "Types whose fields are all public with no encapsulated unsafe consumers or Drop invariants have no hidden type invariant."
+      ],
+      "transition": ["Updates receiver/output representation fields (`Output invariant` for Stage II-C)"],
+      "modifies": ["Self representation fields"],
+      "exits": {
+        "normal": "Returns with representation invariant `I(Self)` upheld.",
+        "unwind": "Must leave `Self` in a drop-safe state if panic occurs before restoration.",
+        "can_unwind_by_default": false
+      },
+      "default_slots": [
+        "type_invariant.preserved"
+      ]
+    },
+    {
+      "rule_id": "C7.2_UnsafeTraitContract",
+      "family": "F7_TypeAndTraitInvariants",
+      "hazard_category": "unsafe_trait",
+      "reference_clauses": [
+        "[safety.unsafe-trait-impl]",
+        "[unsafe.trait]",
+        "[unsafe.impl]"
+      ],
+      "atomic_predicates": [
+        {
+          "id": "unsafe_trait_contract_upheld",
+          "desc": "Every `unsafe impl` implementor must uphold the trait's safety invariants and postconditions relied upon by safe generic consumers.",
+          "slot_id": "trait.implementor_invariants"
+        }
+      ],
+      "match_pattern": "`unsafe trait` item declaration",
+      "requires": [
+        "Every `unsafe impl` implementor must uphold the trait's safety invariants and postconditions relied upon by safe generic consumers"
+      ],
+      "exemptions": [],
+      "transition": ["Declares implementor-side safety contract for all `unsafe impl` blocks"],
+      "modifies": ["none (trait-level contract declaration)"],
+      "exits": {
+        "normal": "Implementor methods must uphold contract on normal return.",
+        "unwind": "Implementor methods must remain sound if unwinding occurs.",
+        "can_unwind_by_default": false
+      },
+      "default_slots": [
+        "trait.implementor_invariants"
+      ]
+    }
+  ],
+  "non_ub_exclusions": [
+    {
+      "exclusion_id": "E1_MemoryLeakOrSkipDrop",
+      "title": "Memory leaks or skipping destructors (`mem::forget`, `ManuallyDrop`, `Rc` cycles)",
+      "reference_clauses": ["[not-unsafe]"],
+      "rationale": "Failing to free memory or run `Drop` is safe in Rust and NOT UB (unless an explicit `Pin` structural drop guarantee is violated)."
+    },
+    {
+      "exclusion_id": "E2_DeadlockOrRaceFreeStall",
+      "title": "Deadlocks and race-free synchronization stalls",
+      "reference_clauses": ["[not-unsafe]"],
+      "rationale": "Deadlocks are safe and NOT UB; only unsynchronized data races (`[undefined.race]`) constitute UB."
+    },
+    {
+      "exclusion_id": "E3_CheckedOrWrappingOverflow",
+      "title": "Safe/wrapping/checked/saturating integer or pointer arithmetic",
+      "reference_clauses": ["[not-unsafe]"],
+      "rationale": "Standard checked/wrapping integer overflow and `ptr::wrapping_add`/`wrapping_offset`/`arith_offset` are safe and NOT UB (unlike `unchecked_*` or in-bounds `ptr::offset`)."
+    },
+    {
+      "exclusion_id": "E4_ExplicitPanicOrAbort",
+      "title": "Safe panics, assertions, and process aborts",
+      "reference_clauses": ["[not-unsafe]"],
+      "rationale": "Calling `panic!`, `assert!`, `unreachable!()`, or `abort()` is NOT UB (except when unwinding crosses a non-unwind ABI boundary or leaves a broken unsafe type invariant)."
+    },
+    {
+      "exclusion_id": "E5_SafeLogicError",
+      "title": "Safe logic errors (e.g., inconsistent `Ord`/`Eq`/`Hash`)",
+      "reference_clauses": ["[not-unsafe]"],
+      "rationale": "Incorrect safe trait logic is NOT UB unless unsafe code unsoundly relies on a safe trait without an `unsafe trait` contract."
+    },
+    {
+      "exclusion_id": "E6_PointerAddrInteger",
+      "title": "Observing a pointer's numerical address at runtime (`ptr as usize`, `ptr.addr()`)",
+      "reference_clauses": ["[not-unsafe]"],
+      "rationale": "Casting or inspecting a pointer's address as an integer at runtime is NOT UB (only dereferencing or violating CTFE provenance rules in `const` evaluation is UB)."
+    }
+  ]
+}

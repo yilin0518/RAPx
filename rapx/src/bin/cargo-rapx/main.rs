@@ -77,7 +77,13 @@ fn main() {
 
     match args::get_arg(1).unwrap() {
         "rapx" => {
-            let _ = args::cargo_cli();
+            let cli_args = args::cargo_cli();
+            if let cli::Commands::Agent(agent_args) = &cli_args.args().command
+                && let cli::AgentAction::VerifyMiri(miri_args) = &agent_args.action
+            {
+                rapx::agent::miri_oracle::run_cli(miri_args);
+                return;
+            }
             phase_cargo_rap()
         }
         arg if arg.ends_with("rustc") => phase_rustc_wrapper(),

@@ -2,6 +2,7 @@
 
 #[macro_use]
 pub mod util;
+pub mod agent;
 pub mod analysis;
 pub mod audit;
 pub mod check;
@@ -38,6 +39,7 @@ extern crate rustc_type_ir;
 extern crate thin_vec;
 
 use crate::{
+    agent::AgentQueryRunner,
     analysis::{alias::mfp::MfpAliasAnalyzer, api_dependency, scan::ScanAnalysis},
     audit::SafetyDocAudit,
     check::{opt::Opt, rcanary::rCanary, safedrop::SafeDrop},
@@ -283,6 +285,10 @@ pub fn start_analyzer(tcx: TyCtxt, callback: &RapCallback) {
             if *safety_doc {
                 SafetyDocAudit::new(tcx).run();
             }
+        }
+
+        Commands::Agent(args) => {
+            AgentQueryRunner::new(tcx, args.clone()).run();
         }
     }
 }
