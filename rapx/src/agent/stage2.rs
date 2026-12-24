@@ -1,16 +1,17 @@
-//! Stage II (`II. Infer contracts & invariants`):
-//! - **II-A. Forward Analysis & Z3 Discharge Prover**: Evaluates every Stage I
-//!   atomic precondition predicate into `discharged`, `residual`, or
-//!   `conditional_residual` using 6 strict machine certificates
-//!   (`TypeLayoutIdentity`, `StaticParamType`, `DominatingBranchZ3Unsat`,
+//! Stage II (`Static Attribution & Source Projection — Compiler Facts Only · No Formal Proof / No SMT`):
+//! - **II-A. Responsibility Attribution**: Evaluates every Stage I atomic
+//!   precondition predicate into `discharged`, `residual`, or `conditional_residual`
+//!   using 5 pure compiler-fact certificates (`TypeLayoutIdentity`, `StaticParamType`,
 //!   `DominatingPriorStore`, `LocallyFreshSource`, `CheckedStructInvariant`)
 //!   under conservative boundary rules **B1–B6**.
-//! - **II-B. Backward Projection & Candidate Contract Slicing**: Extracts compact
-//!   backward def-use MIR slices and entry-bound `guard => condition` candidate
-//!   clauses for every `residual` / `conditional_residual` predicate.
-//! - **II-C. Struct Invariant Inference**: Inspects `Self` ADT encapsulation
-//!   (`encapsulation_closed`), constructors, mutators, and safe consumers/`Drop`
-//!   to identify verified invariant-protected private fields (**Rules B5–B6**).
+//! - **II-B. Source-Level Projection**: Projects residual predicates back onto
+//!   Rust `source_snippet`, explicit `operand_layout`, `rust_explanation`,
+//!   non-binding `mitigation_hints`, entry-bound `guard => condition` clauses,
+//!   and deduplicated `grouped_residual_clauses`.
+//! - **II-C. Global Structural View**: Inspects `Self` ADT encapsulation
+//!   (`has_private_fields` prerequisite + `E1`–`E4` existence triggers),
+//!   constructors, mutators, pure-safe `unsafe` methods, and safe consumers/`Drop`
+//!   to surface invariant hints and verified protected fields (**Rules B5–B6**).
 
 use crate::{
     agent::{
@@ -18,13 +19,13 @@ use crate::{
         model::{
             BoundOperand, CandidateContractClause, CanonicalSlot, ConstructorSummary,
             ConsumerObligationSummary, DischargeSummary, EntryFact, GroupedResidualClause,
-            GuardedObligation, MutatorSummary, ObligationVerdict, ParamInfo, PredicateVerdict,
-            Stage2InferenceReport, StructInvariantView,
+            GuardedObligation, MutatorSummary, ObligationVerdict, OperandLayoutInfo, ParamInfo,
+            PredicateVerdict, Stage2InferenceReport, StructInvariantView,
         },
         spec::{AgentSafetySpec, AtomicPredicate},
         ub_rules::{self, BodyOriginContext},
     },
-    compat::{self, MirTerminatorExt as _},
+    compat::MirTerminatorExt as _,
     util::{
         mir_utils::{dep_callee_def_id, layout_of_ty},
         name::parse_signature,
@@ -33,16 +34,12 @@ use crate::{
 use rustc_hir::{Safety, def::DefKind, def_id::DefId};
 use rustc_middle::{
     mir::{
-        AggregateKind, BasicBlock, BinOp, Body, BorrowKind, Const, Local, Operand, Place,
-        ProjectionElem, RawPtrKind, Rvalue, StatementKind, TerminatorKind, UnOp,
+        AggregateKind, BasicBlock, Body, BorrowKind, Local, Operand, Place, ProjectionElem,
+        RawPtrKind, Rvalue, StatementKind, TerminatorKind,
     },
-    ty::{AssocKind, IntTy, Mutability, Ty, TyCtxt, TyKind, UintTy},
+    ty::{AssocKind, Mutability, Ty, TyCtxt, TyKind},
 };
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
-use z3::{
-    Config, Context, Params, SatResult, Solver,
-    ast::{Ast, Bool, Int},
-};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 
 // ============================================================================
 // Batch-Level Stage II-C Cache (Pre-indexed Trait Impls + Memoized ADT Views)
@@ -111,9 +108,9 @@ impl Stage2Cache {
 // Public Entry Points
 // ============================================================================
 
-/// Execute Stage II (`II-C` Struct Invariant View -> `II-A` Forward Analysis &
-/// Z3 Discharge Prover -> `II-B` Backward Slicing & Candidate Contract Clauses)
-/// over Stage I `GuardedObligation` records for `root_def_id`.
+/// Execute Stage II (`II-C` Global Structural View -> `II-A` Responsibility Attribution
+/// -> `II-B` Source-Level Projection & Candidate Contract Clauses) over Stage I
+/// `GuardedObligation` records for `root_def_id`. No SMT/Z3 solver is used.
 #[allow(clippy::too_many_arguments)]
 pub fn infer_stage2<'tcx>(
     tcx: TyCtxt<'tcx>,
@@ -140,7 +137,7 @@ pub fn infer_stage2<'tcx>(
     // 1. Entry facts from static parameter types.
     let entry_facts = extract_entry_facts(tcx, params, &param_tys);
 
-    // 2. Stage II-C: Struct Invariant View (when `Self` is a local ADT with unsafe wrappers).
+    // 2. Stage II-C: Global Structural View (prerequisite + E1–E4 triggers).
     let struct_invariant_view = self_adt_id.and_then(|adt_id| match cache {
         Some(c) => c.get_or_build_struct_view(tcx, adt_id, spec),
         None => build_struct_invariant_view(tcx, adt_id, root_def_id, spec),
@@ -149,18 +146,18 @@ pub fn infer_stage2<'tcx>(
     // Private fields on `Self` (for Rule B5 / `mentions_private_self_field` tagging).
     let private_self_fields = collect_private_self_fields(tcx, self_adt_id);
 
-    // 3. Build Stage II-A MIR symbolic environment on `root_def_id` (if MIR exists).
+    // 3. Build Stage II-A MIR compiler-fact environment on `root_def_id` (if MIR exists).
     let root_param_names: Vec<String> = params.iter().map(|p| p.name.clone()).collect();
     let root_body_ctx = if has_mir_body && tcx.is_mir_available(root_def_id) {
         let body = tcx.optimized_mir(root_def_id);
         let origin_ctx = ub_rules::build_body_origin_context(tcx, body, 0, &root_param_names);
-        let sym_env = MirSymbolicEnv::build(tcx, root_def_id, body, &origin_ctx, &param_tys);
-        Some((body, origin_ctx, sym_env))
+        let fact_env = MirFactEnv::build(tcx, root_def_id, body, &origin_ctx, &param_tys);
+        Some((body, origin_ctx, fact_env))
     } else {
         None
     };
 
-    // 4. Evaluate every obligation's atomic predicates (II-A) & build candidate clauses (II-B).
+    // 4. Evaluate every obligation's atomic predicates (II-A) & build projected clauses (II-B).
     let root_has_self = is_fn_like
         && tcx
             .opt_associated_item(root_def_id)
@@ -177,19 +174,6 @@ pub fn infer_stage2<'tcx>(
             .filter(|_| obl.site.depth == 0)
             .and_then(|(body, _, _)| parse_bb_label(&obl.site.bb, body));
 
-        // Build per-site Z3 path prover once per obligation (reused across all predicates at this site).
-        let z3_cfg = Config::new();
-        let z3_ctx = Context::new(&z3_cfg);
-        let z3_prover = if let (Some((body, origin_ctx, sym_env)), Some(bb)) =
-            (&root_body_ctx, site_bb)
-        {
-            Some(Z3PathProver::for_block(
-                &z3_ctx, tcx, body, origin_ctx, sym_env, bb,
-            ))
-        } else {
-            None
-        };
-
         for pred in &obl.atomic_predicates {
             let verdict = evaluate_atomic_predicate(
                 tcx,
@@ -201,7 +185,6 @@ pub fn infer_stage2<'tcx>(
                 root_body_ctx.as_ref(),
                 body_def_ids,
                 site_bb,
-                z3_prover.as_ref(),
                 struct_invariant_view.as_ref(),
                 has_params,
                 root_has_self,
@@ -231,9 +214,12 @@ pub fn infer_stage2<'tcx>(
                     pred,
                     &verdict,
                     tcx,
+                    root_def_id,
                     root_body_ctx.as_ref(),
+                    body_def_ids,
                     site_bb,
                     &private_self_fields,
+                    struct_invariant_view.as_ref(),
                 );
                 candidate_contract_clauses.push(clause);
             }
@@ -691,6 +677,7 @@ fn build_struct_invariant_view_cached<'tcx>(
     let mut safe_mutators = Vec::new();
     let mut unsafe_mutators = Vec::new();
     let mut safe_consumers_and_drop = Vec::new();
+    let mut pure_safe_unsafe_methods: Vec<String> = Vec::new();
 
     let mut fields_init_in_safe_ctor: BTreeSet<String> = BTreeSet::new();
     let mut fields_relied_by_consumers: BTreeSet<String> = BTreeSet::new();
@@ -818,8 +805,9 @@ fn build_struct_invariant_view_cached<'tcx>(
             }
         }
 
-        // C. Safe consumers & `Drop::drop`: inspect Stage I UB obligations inside safe methods/Drop
-        if !is_unsafe && tcx.is_mir_available(m_did) {
+        // C. Inspect Stage I UB obligations inside safe methods/Drop (E1) and
+        //    pure-safe `unsafe` methods producing 0 direct UB obligations (E2).
+        if tcx.is_mir_available(m_did) {
             let res = analyze_mir_hazards(
                 tcx,
                 m_did,
@@ -830,7 +818,16 @@ fn build_struct_invariant_view_cached<'tcx>(
                 spec,
                 |_| None,
             );
-            if !res.guarded_obligations.is_empty() {
+            if is_unsafe {
+                if res.guarded_obligations.is_empty() && res.miri_scope.miri_testable {
+                    pure_safe_unsafe_methods.push(m_path.clone());
+                    if has_private_fields && public_unsafe_fields.is_empty() {
+                        inferred_invariant_hints.push(format!(
+                            "Pure-safe `unsafe` method `{m_path}` produced 0 direct UB obligations; likely establishes/modifies a private representation invariant."
+                        ));
+                    }
+                }
+            } else if !res.guarded_obligations.is_empty() {
                 let mut rule_ids = BTreeSet::new();
                 let mut relied_fields = BTreeSet::new();
                 let mut required_predicates = BTreeSet::new();
@@ -867,7 +864,7 @@ fn build_struct_invariant_view_cached<'tcx>(
                 let rule_vec: Vec<String> = rule_ids.into_iter().collect();
                 let field_vec: Vec<String> = relied_fields.into_iter().collect();
                 let pred_vec: Vec<String> = required_predicates.into_iter().collect();
-                if has_closed_unsafe_fields && !field_vec.is_empty() {
+                if has_private_fields && public_unsafe_fields.is_empty() && !field_vec.is_empty() {
                     inferred_invariant_hints.push(format!(
                         "{} `{}` relies on `Self.{{{}}}` under [{}].",
                         if is_drop { "Drop" } else { "Safe consumer" },
@@ -887,7 +884,7 @@ fn build_struct_invariant_view_cached<'tcx>(
         }
     }
 
-    // General constructor-gated `#[target_feature]` capability-token invariant:
+    // General constructor-gated `#[target_feature]` capability-token invariant (collected for ALL structs):
     // if the struct has private fields (preventing external struct-literal construction)
     // and at least one constructor, compute the intersection of established target features
     // across ALL constructors (safe and unsafe).
@@ -917,16 +914,34 @@ fn build_struct_invariant_view_cached<'tcx>(
             Vec::new()
         };
 
-    if private_unsafe_fields.is_empty()
+    // Prerequisite: `has_private_fields`; existence triggers E1–E4.
+    let mut invariant_existence_triggers = Vec::new();
+    if has_private_fields {
+        if !safe_consumers_and_drop.is_empty() {
+            invariant_existence_triggers.push("E1_SafeConsumerUsesUnsafe".to_string());
+        }
+        if !pure_safe_unsafe_methods.is_empty() {
+            invariant_existence_triggers.push("E2_PureSafeUnsafeMethod".to_string());
+        }
+        if !guaranteed_target_features.is_empty() {
+            invariant_existence_triggers.push("E3_ConstructorTargetFeature".to_string());
+        }
+        if !private_unsafe_fields.is_empty() {
+            invariant_existence_triggers.push("E4_PrivateUnsafePrimitiveField".to_string());
+        }
+    }
+
+    if !(has_private_fields && !invariant_existence_triggers.is_empty())
         && public_unsafe_fields.is_empty()
-        && guaranteed_target_features.is_empty()
     {
         return None;
     }
 
     let has_closed_target_feature_token =
         has_private_fields && !guaranteed_target_features.is_empty();
-    let encapsulation_closed = has_closed_unsafe_fields || has_closed_target_feature_token;
+    let encapsulation_closed = has_private_fields
+        && public_unsafe_fields.is_empty()
+        && !invariant_existence_triggers.is_empty();
     let adt_name = tcx.def_path_str(adt_def_id);
     if has_closed_target_feature_token {
         inferred_invariant_hints.push(format!(
@@ -936,7 +951,7 @@ fn build_struct_invariant_view_cached<'tcx>(
     }
 
     // Rule B5 & B6: Only closed-encapsulation structs with unsafe wrapper fields and safe constructors
-    // or safe consumers/Drop yield `verified_invariant_protected_fields`.
+    // or safe consumers/Drop yield `verified_invariant_protected_fields` for auto-discharge.
     let verified_invariant_protected_fields: Vec<String> = if has_closed_unsafe_fields
         && (!safe_constructors.is_empty() || !safe_consumers_and_drop.is_empty())
     {
@@ -963,6 +978,8 @@ fn build_struct_invariant_view_cached<'tcx>(
         safe_consumers_and_drop,
         verified_invariant_protected_fields,
         guaranteed_target_features,
+        invariant_existence_triggers,
+        pure_safe_unsafe_methods,
         inferred_invariant_hints,
     })
 }
@@ -1011,39 +1028,8 @@ fn collect_self_fields_in_rvalue(
 }
 
 // ============================================================================
-// Stage II-A: MIR Symbolic Environment & Z3 Path Prover
+// Stage II-A: MIR Compiler-Fact Environment (No SMT / No Z3)
 // ============================================================================
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum SymBinOp {
-    Eq,
-    Ne,
-    Lt,
-    Le,
-    Gt,
-    Ge,
-    Add,
-    Sub,
-    Mul,
-    BitAnd,
-    BitOr,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum SymExpr {
-    Var(String),
-    IntConst(i128),
-    BoolConst(bool),
-    IsNull(Box<SymExpr>),
-    Len(Box<SymExpr>),
-    Addr(Box<SymExpr>),
-    Not(Box<SymExpr>),
-    BinOp {
-        op: SymBinOp,
-        lhs: Box<SymExpr>,
-        rhs: Box<SymExpr>,
-    },
-}
 
 /// Tracks pointer provenance/origin metadata for a MIR local.
 #[derive(Debug, Clone)]
@@ -1076,18 +1062,14 @@ struct PriorStoreSite<'tcx> {
     is_valid_rust_value: bool,
 }
 
-struct MirSymbolicEnv<'tcx> {
-    /// Symbolic expressions computed for MIR locals.
-    local_exprs: HashMap<Local, SymExpr>,
+struct MirFactEnv<'tcx> {
     /// Pointer origin / freshness / struct-field metadata per local.
     ptr_meta: HashMap<Local, LocalPtrMeta<'tcx>>,
-    /// Integer range bounds `[min, max]` for entry parameters and typed locals.
-    var_int_bounds: HashMap<String, (Option<i128>, Option<i128>)>,
     /// All whole-object store sites (`*p = v`, `ptr::write`, `MaybeUninit::write`) in the body.
     store_sites: Vec<PriorStoreSite<'tcx>>,
 }
 
-impl<'tcx> MirSymbolicEnv<'tcx> {
+impl<'tcx> MirFactEnv<'tcx> {
     fn build(
         tcx: TyCtxt<'tcx>,
         root_def_id: DefId,
@@ -1095,15 +1077,12 @@ impl<'tcx> MirSymbolicEnv<'tcx> {
         origin_ctx: &BodyOriginContext,
         param_tys: &[Ty<'tcx>],
     ) -> Self {
-        let mut local_exprs: HashMap<Local, SymExpr> = HashMap::new();
         let mut ptr_meta: HashMap<Local, LocalPtrMeta<'tcx>> = HashMap::new();
-        let mut var_int_bounds: HashMap<String, (Option<i128>, Option<i128>)> = HashMap::new();
         let mut store_sites: Vec<PriorStoreSite<'tcx>> = Vec::new();
-        let typing_env = compat::typing_env_post_analysis(tcx, root_def_id);
 
         // Pre-pass (non-SSA soundness): count direct definitions and mutable address-takes
         // for every local so reassigned or mutably-borrowed locals are never pinned to their
-        // first assignment in `local_exprs` or `ptr_meta`.
+        // first assignment in `ptr_meta`.
         let mut def_counts: HashMap<Local, usize> = HashMap::new();
         let mut mut_addressed: HashSet<Local> = HashSet::new();
         for bb in body.basic_blocks.iter() {
@@ -1148,40 +1127,33 @@ impl<'tcx> MirSymbolicEnv<'tcx> {
                 .cloned()
                 .unwrap_or_else(|| format!("param:{arg_idx}"));
             let trackable = can_track_local(local);
-            if trackable {
-                local_exprs.insert(local, SymExpr::Var(origin.clone()));
-            }
 
-            if let Some(&pty) = param_tys.get(arg_idx) {
-                if let Some(bounds) = int_type_bounds(tcx, pty) {
-                    var_int_bounds.insert(origin.clone(), bounds);
-                }
-                if trackable {
-                    let p_pointee = extract_pointee_ty(tcx, pty);
-                    let src_align = p_pointee
-                        .and_then(|pt| layout_of_ty(tcx, root_def_id, pt))
-                        .map(|l| l.align.bytes());
-                    ptr_meta.insert(
-                        local,
-                        LocalPtrMeta {
-                            is_locally_fresh: false,
-                            source_align: src_align,
-                            param_source: Some((arg_idx, false)),
-                            self_field_source: None,
-                            canonical_origin: origin,
-                            from_unsafe_cell: ub_rules::ty_contains_direct_unsafe_cell(tcx, pty, 0),
-                            pointee_ty: p_pointee,
-                        },
-                    );
-                }
+            if let Some(&pty) = param_tys.get(arg_idx)
+                && trackable
+            {
+                let p_pointee = extract_pointee_ty(tcx, pty);
+                let src_align = p_pointee
+                    .and_then(|pt| layout_of_ty(tcx, root_def_id, pt))
+                    .map(|l| l.align.bytes());
+                ptr_meta.insert(
+                    local,
+                    LocalPtrMeta {
+                        is_locally_fresh: false,
+                        source_align: src_align,
+                        param_source: Some((arg_idx, false)),
+                        self_field_source: None,
+                        canonical_origin: origin,
+                        from_unsafe_cell: ub_rules::ty_contains_direct_unsafe_cell(tcx, pty, 0),
+                        pointee_ty: p_pointee,
+                    },
+                );
             }
         }
 
         // Track locals whose addresses come from local stack slots (`local > arg_count`).
         let is_stack_local = |loc: Local| loc.as_usize() > body.arg_count;
 
-        // 4 relaxation passes over statements & call terminators to build symbolic expressions
-        // and pointer provenance metadata cleanly even across basic blocks.
+        // 4 relaxation passes over statements & call terminators to build pointer provenance metadata.
         for _pass in 0..4 {
             for bb in body.basic_blocks.iter() {
                 for stmt in &bb.statements {
@@ -1196,37 +1168,9 @@ impl<'tcx> MirSymbolicEnv<'tcx> {
                     if !can_track_local(lhs_local) {
                         continue;
                     }
-                    if let Some(bounds) = int_type_bounds(tcx, body.local_decls[lhs_local].ty) {
-                        if let Some(orig) = origin_ctx.local_origins.get(&lhs_local) {
-                            var_int_bounds.entry(orig.clone()).or_insert(bounds);
-                        }
-                    }
 
                     match rhs {
-                        Rvalue::Use(op, ..) => {
-                            if let Some(expr) =
-                                operand_to_sym(tcx, typing_env, body, op, &local_exprs, origin_ctx)
-                            {
-                                local_exprs.entry(lhs_local).or_insert(expr);
-                            }
-                            if let Operand::Copy(p) | Operand::Move(p) = op {
-                                propagate_place_ptr_meta(
-                                    tcx,
-                                    root_def_id,
-                                    body,
-                                    p,
-                                    lhs_local,
-                                    origin_ctx,
-                                    &mut ptr_meta,
-                                );
-                            }
-                        }
-                        Rvalue::Cast(_, op, _) => {
-                            if let Some(expr) =
-                                operand_to_sym(tcx, typing_env, body, op, &local_exprs, origin_ctx)
-                            {
-                                local_exprs.entry(lhs_local).or_insert(expr);
-                            }
+                        Rvalue::Use(op, ..) | Rvalue::Cast(_, op, _) => {
                             if let Operand::Copy(p) | Operand::Move(p) = op {
                                 propagate_place_ptr_meta(
                                     tcx,
@@ -1242,7 +1186,8 @@ impl<'tcx> MirSymbolicEnv<'tcx> {
                         Rvalue::Ref(_, _, p) | Rvalue::RawPtr(_, p) => {
                             if p.projection.is_empty() && is_stack_local(p.local) {
                                 let base_ty = body.local_decls[p.local].ty;
-                                let inner_ty = unwrap_maybe_uninit_ty(tcx, base_ty).unwrap_or(base_ty);
+                                let inner_ty =
+                                    unwrap_maybe_uninit_ty(tcx, base_ty).unwrap_or(base_ty);
                                 let align = layout_of_ty(tcx, root_def_id, inner_ty)
                                     .map(|l| l.align.bytes());
                                 let origin = format!("local:{:?}", p.local);
@@ -1253,14 +1198,13 @@ impl<'tcx> MirSymbolicEnv<'tcx> {
                                         source_align: align,
                                         param_source: None,
                                         self_field_source: None,
-                                        canonical_origin: origin.clone(),
+                                        canonical_origin: origin,
                                         from_unsafe_cell: ub_rules::ty_contains_direct_unsafe_cell(
                                             tcx, base_ty, 0,
                                         ),
                                         pointee_ty: Some(inner_ty),
                                     },
                                 );
-                                local_exprs.entry(lhs_local).or_insert(SymExpr::Var(origin));
                             } else {
                                 propagate_place_ptr_meta(
                                     tcx,
@@ -1283,62 +1227,12 @@ impl<'tcx> MirSymbolicEnv<'tcx> {
                                 origin_ctx,
                                 &mut ptr_meta,
                             );
-                            if p.projection.is_empty()
-                                && let Some(e) = local_exprs.get(&p.local).cloned()
-                            {
-                                local_exprs.entry(lhs_local).or_insert(e);
-                            }
-                        }
-                        Rvalue::UnaryOp(UnOp::Not, op) => {
-                            if let Some(inner) =
-                                operand_to_sym(tcx, typing_env, body, op, &local_exprs, origin_ctx)
-                            {
-                                local_exprs
-                                    .entry(lhs_local)
-                                    .or_insert_with(|| SymExpr::Not(Box::new(inner)));
-                            }
-                        }
-                        Rvalue::UnaryOp(UnOp::PtrMetadata, op) => {
-                            // `s.len()` on slices `&[T]`/`&mut [T]` lowers to `UnOp::PtrMetadata` in MIR!
-                            if let Some(inner) =
-                                operand_to_sym(tcx, typing_env, body, op, &local_exprs, origin_ctx)
-                            {
-                                local_exprs
-                                    .entry(lhs_local)
-                                    .or_insert_with(|| SymExpr::Len(Box::new(inner)));
-                            }
-                        }
-                        Rvalue::BinaryOp(bop, pair) => {
-                            if let Some(sbop) = map_binop(*bop)
-                                && let Some(la) = operand_to_sym(
-                                    tcx,
-                                    typing_env,
-                                    body,
-                                    &pair.0,
-                                    &local_exprs,
-                                    origin_ctx,
-                                )
-                                && let Some(rb) = operand_to_sym(
-                                    tcx,
-                                    typing_env,
-                                    body,
-                                    &pair.1,
-                                    &local_exprs,
-                                    origin_ctx,
-                                )
-                            {
-                                local_exprs.entry(lhs_local).or_insert_with(|| SymExpr::BinOp {
-                                    op: sbop,
-                                    lhs: Box::new(la),
-                                    rhs: Box::new(rb),
-                                });
-                            }
                         }
                         _ => {}
                     }
                 }
 
-                // Terminator calls: `is_null`, `len`, `addr`, `as_ptr`/`as_mut_ptr`/`cast`, `add`/`sub`/`offset`.
+                // Terminator calls: `as_ptr`/`as_mut_ptr`/`cast*`/`get`, `add`/`sub`/`offset`.
                 if let TerminatorKind::Call {
                     func,
                     args,
@@ -1351,58 +1245,28 @@ impl<'tcx> MirSymbolicEnv<'tcx> {
                 {
                     let dst = destination.local;
                     let path = tcx.def_path_str(callee_id);
-                    if let Some(arg0) = args.first() {
-                        let a0_sym = operand_to_sym(
-                            tcx,
-                            typing_env,
-                            body,
-                            &arg0.node,
-                            &local_exprs,
-                            origin_ctx,
-                        );
-                        if path.ends_with("::is_null") {
-                            if let Some(s) = a0_sym {
-                                local_exprs
-                                    .entry(dst)
-                                    .or_insert_with(|| SymExpr::IsNull(Box::new(s)));
-                            }
-                        } else if path.ends_with("::len") {
-                            if let Some(s) = a0_sym {
-                                local_exprs
-                                    .entry(dst)
-                                    .or_insert_with(|| SymExpr::Len(Box::new(s)));
-                            }
-                        } else if path.ends_with("::addr") {
-                            if let Some(s) = a0_sym {
-                                local_exprs
-                                    .entry(dst)
-                                    .or_insert_with(|| SymExpr::Addr(Box::new(s)));
-                            }
-                        } else if path.ends_with("::as_ptr")
+                    if let Some(arg0) = args.first()
+                        && let Operand::Copy(p) | Operand::Move(p) = &arg0.node
+                    {
+                        if path.ends_with("::as_ptr")
                             || path.ends_with("::as_mut_ptr")
                             || path.ends_with("::cast")
                             || path.ends_with("::cast_const")
                             || path.ends_with("::cast_mut")
                             || path.ends_with("::get")
                         {
-                            if let Some(s) = a0_sym {
-                                local_exprs.entry(dst).or_insert(s);
-                            }
-                            if let Operand::Copy(p) | Operand::Move(p) = &arg0.node {
-                                if let Some(mut meta) = ptr_meta.get(&p.local).cloned() {
-                                    // `as_ptr`/`as_mut_ptr` preserves freshness/source/self_field!
-                                    if path.ends_with("::as_mut_ptr") || path.ends_with("::as_ptr") {
-                                        if let Some(dst_pt) =
-                                            extract_pointee_ty(tcx, body.local_decls[dst].ty)
-                                        {
-                                            meta.pointee_ty = Some(dst_pt);
-                                        }
+                            if let Some(mut meta) = ptr_meta.get(&p.local).cloned() {
+                                if path.ends_with("::as_mut_ptr") || path.ends_with("::as_ptr") {
+                                    if let Some(dst_pt) =
+                                        extract_pointee_ty(tcx, body.local_decls[dst].ty)
+                                    {
+                                        meta.pointee_ty = Some(dst_pt);
                                     }
-                                    if path.contains("UnsafeCell") || path.contains("unsafe_cell") {
-                                        meta.from_unsafe_cell = true;
-                                    }
-                                    ptr_meta.entry(dst).or_insert(meta);
                                 }
+                                if path.contains("UnsafeCell") || path.contains("unsafe_cell") {
+                                    meta.from_unsafe_cell = true;
+                                }
+                                ptr_meta.entry(dst).or_insert(meta);
                             }
                         } else if (path.ends_with("::add")
                             || path.ends_with("::sub")
@@ -1414,21 +1278,20 @@ impl<'tcx> MirSymbolicEnv<'tcx> {
                             // Element-scaled pointer arithmetic preserves `self.<field>` base
                             // alignment (modulo T), but marks `is_offset = true` so bounds/init
                             // are NOT discharged!
-                            if let Operand::Copy(p) | Operand::Move(p) = &arg0.node {
-                                if let Some(mut meta) = ptr_meta.get(&p.local).cloned() {
-                                    meta.is_locally_fresh = false;
-                                    if let Some((idx, _)) = meta.param_source {
-                                        meta.param_source = Some((idx, true));
-                                    }
-                                    if let Some((fname, _)) = meta.self_field_source {
-                                        meta.self_field_source = Some((fname, true));
-                                    }
-                                    meta.canonical_origin = format!("{}+offset", meta.canonical_origin);
-                                    if path.contains("UnsafeCell") || path.contains("unsafe_cell") {
-                                        meta.from_unsafe_cell = true;
-                                    }
-                                    ptr_meta.entry(dst).or_insert(meta);
+                            if let Some(mut meta) = ptr_meta.get(&p.local).cloned() {
+                                meta.is_locally_fresh = false;
+                                if let Some((idx, _)) = meta.param_source {
+                                    meta.param_source = Some((idx, true));
                                 }
+                                if let Some((fname, _)) = meta.self_field_source {
+                                    meta.self_field_source = Some((fname, true));
+                                }
+                                meta.canonical_origin =
+                                    ub_rules::append_offset_origin(&meta.canonical_origin);
+                                if path.contains("UnsafeCell") || path.contains("unsafe_cell") {
+                                    meta.from_unsafe_cell = true;
+                                }
+                                ptr_meta.entry(dst).or_insert(meta);
                             }
                         }
                     }
@@ -1505,10 +1368,8 @@ impl<'tcx> MirSymbolicEnv<'tcx> {
             }
         }
 
-        MirSymbolicEnv {
-            local_exprs,
+        MirFactEnv {
             ptr_meta,
-            var_int_bounds,
             store_sites,
         }
     }
@@ -1583,424 +1444,6 @@ fn propagate_place_ptr_meta<'tcx>(
     }
 }
 
-fn map_binop(op: BinOp) -> Option<SymBinOp> {
-    match op {
-        BinOp::Eq => Some(SymBinOp::Eq),
-        BinOp::Ne => Some(SymBinOp::Ne),
-        BinOp::Lt => Some(SymBinOp::Lt),
-        BinOp::Le => Some(SymBinOp::Le),
-        BinOp::Gt => Some(SymBinOp::Gt),
-        BinOp::Ge => Some(SymBinOp::Ge),
-        BinOp::Add | BinOp::AddUnchecked | BinOp::AddWithOverflow => Some(SymBinOp::Add),
-        BinOp::Sub | BinOp::SubUnchecked | BinOp::SubWithOverflow => Some(SymBinOp::Sub),
-        BinOp::Mul | BinOp::MulUnchecked | BinOp::MulWithOverflow => Some(SymBinOp::Mul),
-        BinOp::BitAnd => Some(SymBinOp::BitAnd),
-        BinOp::BitOr => Some(SymBinOp::BitOr),
-        _ => None,
-    }
-}
-
-fn eval_const_to_i128<'tcx>(
-    tcx: TyCtxt<'tcx>,
-    typing_env: rustc_middle::ty::TypingEnv<'tcx>,
-    c: &Const<'tcx>,
-) -> Option<i128> {
-    let ty = c.ty();
-    let bits = match *c {
-        Const::Val(val, _) => val.try_to_scalar_int().map(|s| s.to_bits(s.size())),
-        _ => c.try_eval_bits(tcx, typing_env),
-    }?;
-    match ty.kind() {
-        TyKind::Bool => Some(if bits != 0 { 1 } else { 0 }),
-        TyKind::Uint(_) => i128::try_from(bits).ok(),
-        TyKind::Int(ity) => {
-            let signed = match ity {
-                IntTy::I8 => (bits as u8) as i8 as i128,
-                IntTy::I16 => (bits as u16) as i16 as i128,
-                IntTy::I32 => (bits as u32) as i32 as i128,
-                IntTy::I64 => (bits as u64) as i64 as i128,
-                IntTy::I128 => bits as i128,
-                IntTy::Isize => (bits as u64) as i64 as i128,
-            };
-            Some(signed)
-        }
-        TyKind::RawPtr(..) => i128::try_from(bits).ok(),
-        _ => None,
-    }
-}
-
-fn operand_to_sym<'tcx>(
-    tcx: TyCtxt<'tcx>,
-    typing_env: rustc_middle::ty::TypingEnv<'tcx>,
-    body: &Body<'tcx>,
-    op: &Operand<'tcx>,
-    local_exprs: &HashMap<Local, SymExpr>,
-    origin_ctx: &BodyOriginContext,
-) -> Option<SymExpr> {
-    match op {
-        Operand::Copy(p) | Operand::Move(p) => {
-            if p.projection.is_empty() {
-                if let Some(expr) = local_exprs.get(&p.local) {
-                    return Some(expr.clone());
-                }
-                let name = origin_ctx
-                    .local_origins
-                    .get(&p.local)
-                    .cloned()
-                    .unwrap_or_else(|| format!("local:{:?}", p.local));
-                Some(SymExpr::Var(name))
-            } else {
-                // Handle simple `(*self).field` projection as a named symbolic var.
-                let base = origin_ctx
-                    .local_origins
-                    .get(&p.local)
-                    .cloned()
-                    .unwrap_or_else(|| format!("local:{:?}", p.local));
-                let mut cur = base;
-                let mut cur_ty = body.local_decls[p.local].ty;
-                for elem in p.projection.iter() {
-                    match elem {
-                        ProjectionElem::Deref => {
-                            cur_ty = match cur_ty.kind() {
-                                TyKind::Ref(_, inner, _) | TyKind::RawPtr(inner, _) => *inner,
-                                _ => cur_ty,
-                            };
-                        }
-                        ProjectionElem::Field(fidx, fty) => {
-                            if let TyKind::Adt(adt, _) = cur_ty.kind()
-                                && adt.is_struct()
-                            {
-                                let fname = adt
-                                    .non_enum_variant()
-                                    .fields
-                                    .get(fidx)
-                                    .map(|f| f.name.to_string())
-                                    .unwrap_or_else(|| fidx.as_usize().to_string());
-                                cur = format!("{cur}.{fname}");
-                            }
-                            cur_ty = fty;
-                        }
-                        _ => {}
-                    }
-                }
-                Some(SymExpr::Var(cur))
-            }
-        }
-        Operand::Constant(c) => {
-            let v = eval_const_to_i128(tcx, typing_env, &c.const_)?;
-            if c.const_.ty().is_bool() {
-                Some(SymExpr::BoolConst(v != 0))
-            } else {
-                Some(SymExpr::IntConst(v))
-            }
-        }
-        Operand::RuntimeChecks(_) => None,
-    }
-}
-
-fn int_type_bounds<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>) -> Option<(Option<i128>, Option<i128>)> {
-    let ptr_bits = tcx.data_layout.pointer_size().bits();
-    match ty.kind() {
-        TyKind::Uint(UintTy::U8) => Some((Some(0), Some(u8::MAX as i128))),
-        TyKind::Uint(UintTy::U16) => Some((Some(0), Some(u16::MAX as i128))),
-        TyKind::Uint(UintTy::U32) => Some((Some(0), Some(u32::MAX as i128))),
-        TyKind::Uint(UintTy::U64) => Some((Some(0), Some(u64::MAX as i128))),
-        TyKind::Uint(UintTy::Usize) if ptr_bits < 128 => {
-            Some((Some(0), Some((1i128 << ptr_bits) - 1)))
-        }
-        TyKind::Uint(UintTy::Usize) | TyKind::Uint(UintTy::U128) => Some((Some(0), None)),
-        TyKind::Int(IntTy::I8) => Some((Some(i8::MIN as i128), Some(i8::MAX as i128))),
-        TyKind::Int(IntTy::I16) => Some((Some(i16::MIN as i128), Some(i16::MAX as i128))),
-        TyKind::Int(IntTy::I32) => Some((Some(i32::MIN as i128), Some(i32::MAX as i128))),
-        TyKind::Int(IntTy::I64) => Some((Some(i64::MIN as i128), Some(i64::MAX as i128))),
-        TyKind::Int(IntTy::Isize) if ptr_bits < 128 => {
-            let hi = (1i128 << (ptr_bits - 1)) - 1;
-            let lo = -(1i128 << (ptr_bits - 1));
-            Some((Some(lo), Some(hi)))
-        }
-        TyKind::Int(IntTy::Isize) => Some((Some(i64::MIN as i128), Some(i64::MAX as i128))),
-        TyKind::Bool => Some((Some(0), Some(1))),
-        _ => None,
-    }
-}
-
-/// Per-program-point Z3 path constraint solver with bounded `rlimit = 50_000`.
-struct Z3PathProver<'z3> {
-    ctx: &'z3 Context,
-    solver: Solver<'z3>,
-    active_guard_descriptions: Vec<String>,
-}
-
-impl<'z3> Z3PathProver<'z3> {
-    fn new(ctx: &'z3 Context) -> Self {
-        let solver = Solver::new(ctx);
-        let mut params = Params::new(ctx);
-        params.set_u32("rlimit", 50_000);
-        solver.set_params(&params);
-        Self {
-            ctx,
-            solver,
-            active_guard_descriptions: Vec::new(),
-        }
-    }
-
-    fn int_const(&self, v: i128) -> Int<'z3> {
-        if let Ok(i) = i64::try_from(v) {
-            Int::from_i64(self.ctx, i)
-        } else if let Ok(u) = u64::try_from(v) {
-            Int::from_u64(self.ctx, u)
-        } else {
-            Int::from_str(self.ctx, &v.to_string()).unwrap_or_else(|| Int::from_i64(self.ctx, 0))
-        }
-    }
-
-    fn int_var(&self, name: &str) -> Int<'z3> {
-        Int::new_const(self.ctx, name)
-    }
-
-    fn ptr_addr_var(&self, canonical_origin: &str) -> Int<'z3> {
-        let norm = normalize_ptr_origin(canonical_origin);
-        Int::new_const(self.ctx, format!("addr::{norm}").as_str())
-    }
-
-    fn len_var(&self, canonical_origin: &str) -> Int<'z3> {
-        let norm = normalize_ptr_origin(canonical_origin);
-        let v = Int::new_const(self.ctx, format!("len::{norm}").as_str());
-        // Lengths are always non-negative (`usize >= 0`).
-        self.solver.assert(&v.ge(&self.int_const(0)));
-        v
-    }
-
-    fn assert_var_bounds(&self, name: &str, bounds: (Option<i128>, Option<i128>)) {
-        let v = self.int_var(name);
-        if let Some(lo) = bounds.0 {
-            self.solver.assert(&v.ge(&self.int_const(lo)));
-        }
-        if let Some(hi) = bounds.1 {
-            self.solver.assert(&v.le(&self.int_const(hi)));
-        }
-    }
-
-    fn lower_int(&self, expr: &SymExpr) -> Option<Int<'z3>> {
-        match expr {
-            SymExpr::Var(name) => Some(self.int_var(&normalize_ptr_origin(name))),
-            SymExpr::IntConst(v) => Some(self.int_const(*v)),
-            SymExpr::BoolConst(b) => Some(self.int_const(if *b { 1 } else { 0 })),
-            SymExpr::Len(inner) => match &**inner {
-                SymExpr::Var(name) => Some(self.len_var(name)),
-                _ => None,
-            },
-            SymExpr::Addr(inner) => match &**inner {
-                SymExpr::Var(name) => Some(self.ptr_addr_var(name)),
-                _ => None,
-            },
-            SymExpr::BinOp { op, lhs, rhs } => {
-                let l = self.lower_int(lhs)?;
-                let r = self.lower_int(rhs)?;
-                match op {
-                    SymBinOp::Add => Some(Int::add(self.ctx, &[&l, &r])),
-                    SymBinOp::Sub => Some(Int::sub(self.ctx, &[&l, &r])),
-                    SymBinOp::Mul => Some(Int::mul(self.ctx, &[&l, &r])),
-                    _ => None,
-                }
-            }
-            _ => None,
-        }
-    }
-
-    fn lower_bool(&self, expr: &SymExpr) -> Option<Bool<'z3>> {
-        match expr {
-            SymExpr::BoolConst(b) => Some(Bool::from_bool(self.ctx, *b)),
-            SymExpr::Var(name) => Some(Bool::new_const(
-                self.ctx,
-                format!("bool::{}", normalize_ptr_origin(name)).as_str(),
-            )),
-            SymExpr::Not(inner) => self.lower_bool(inner).map(|b| b.not()),
-            SymExpr::IsNull(inner) => match &**inner {
-                SymExpr::Var(name) => {
-                    let addr = self.ptr_addr_var(name);
-                    Some(addr._eq(&self.int_const(0)))
-                }
-                _ => None,
-            },
-            SymExpr::BinOp { op, lhs, rhs } => {
-                match op {
-                    SymBinOp::BitAnd => {
-                        let l = self.lower_bool(lhs)?;
-                        let r = self.lower_bool(rhs)?;
-                        return Some(Bool::and(self.ctx, &[&l, &r]));
-                    }
-                    SymBinOp::BitOr => {
-                        let l = self.lower_bool(lhs)?;
-                        let r = self.lower_bool(rhs)?;
-                        return Some(Bool::or(self.ctx, &[&l, &r]));
-                    }
-                    _ => {}
-                }
-                // Handle pointer equality against null constant (`p == 0` / `p != 0`)
-                if matches!(op, SymBinOp::Eq | SymBinOp::Ne) {
-                    if let (SymExpr::Var(name), SymExpr::IntConst(0))
-                    | (SymExpr::IntConst(0), SymExpr::Var(name)) = (&**lhs, &**rhs)
-                    {
-                        let addr = self.ptr_addr_var(name);
-                        let raw = self.int_var(&normalize_ptr_origin(name));
-                        // Link both `addr::name` and `name` to `0` so both pointer & integer queries see it!
-                        let zero = self.int_const(0);
-                        let eq_both = Bool::and(self.ctx, &[&addr._eq(&zero), &raw._eq(&zero)]);
-                        let ne_both = Bool::and(
-                            self.ctx,
-                            &[&addr._eq(&zero).not(), &raw._eq(&zero).not()],
-                        );
-                        return Some(if *op == SymBinOp::Eq { eq_both } else { ne_both });
-                    }
-                }
-                let l = self.lower_int(lhs)?;
-                let r = self.lower_int(rhs)?;
-                match op {
-                    SymBinOp::Eq => Some(l._eq(&r)),
-                    SymBinOp::Ne => Some(l._eq(&r).not()),
-                    SymBinOp::Lt => Some(l.lt(&r)),
-                    SymBinOp::Le => Some(l.le(&r)),
-                    SymBinOp::Gt => Some(l.gt(&r)),
-                    SymBinOp::Ge => Some(l.ge(&r)),
-                    _ => None,
-                }
-            }
-            _ => None,
-        }
-    }
-
-    fn assert_bool(&self, b: &Bool<'z3>) {
-        self.solver.assert(b);
-    }
-
-    /// Core theorem-proving check: returns `true` iff `PathFacts ∧ ¬goal` is `UNSAT`.
-    fn implies(&self, goal: &Bool<'z3>) -> bool {
-        self.solver.push();
-        self.solver.assert(&goal.not());
-        let res = self.solver.check();
-        self.solver.pop(1);
-        res == SatResult::Unsat
-    }
-
-    fn for_block<'tcx>(
-        ctx: &'z3 Context,
-        tcx: TyCtxt<'tcx>,
-        body: &Body<'tcx>,
-        origin_ctx: &BodyOriginContext,
-        sym_env: &MirSymbolicEnv<'tcx>,
-        bb: BasicBlock,
-    ) -> Self {
-        let mut prover = Self::new(ctx);
-        for (name, bounds) in &sym_env.var_int_bounds {
-            prover.assert_var_bounds(&normalize_ptr_origin(name), *bounds);
-        }
-
-        let dominators = body.basic_blocks.dominators();
-        let predecessors = body.basic_blocks.predecessors();
-        if !dominators.is_reachable(bb) {
-            return prover;
-        }
-
-        let mut dom_chain = Vec::new();
-        let mut cur = dominators.immediate_dominator(bb);
-        while let Some(d) = cur {
-            dom_chain.push(d);
-            cur = dominators.immediate_dominator(d);
-        }
-        dom_chain.reverse();
-
-        let typing_env = compat::typing_env_post_analysis(tcx, body.source.def_id());
-        for dom in dom_chain {
-            let TerminatorKind::SwitchInt {
-                ref discr,
-                ref targets,
-            } = body.basic_blocks[dom].rapx_terminator().kind
-            else {
-                continue;
-            };
-
-            // Ignore `Operand::RuntimeChecks` (`ub_checks`, `overflow_checks`).
-            match discr {
-                Operand::RuntimeChecks(_) => continue,
-                Operand::Copy(p) | Operand::Move(p)
-                    if p.projection.is_empty()
-                        && origin_ctx.runtime_check_locals.contains(&p.local) =>
-                {
-                    continue;
-                }
-                _ => {}
-            }
-
-            let mut arm_targets: BTreeMap<BasicBlock, (Vec<u128>, bool)> = BTreeMap::new();
-            for (val, tgt) in targets.iter() {
-                arm_targets.entry(tgt).or_default().0.push(val);
-            }
-            arm_targets.entry(targets.otherwise()).or_default().1 = true;
-
-            let dom_succs: Vec<(BasicBlock, Vec<u128>, bool)> = arm_targets
-                .into_iter()
-                .filter(|(tgt, _)| dominators.dominates(*tgt, bb) && predecessors[*tgt].len() == 1)
-                .map(|(tgt, (vals, is_other))| (tgt, vals, is_other))
-                .collect();
-
-            if dom_succs.len() != 1 {
-                continue;
-            }
-            let (succ, vals, is_otherwise) = &dom_succs[0];
-
-            // Rule B4: NEVER encode `debug_assert*!` or `assert_unsafe_precondition!` into Z3!
-            if ub_rules::switch_is_debug_or_ub_assert(tcx, body, dom, *succ, targets) {
-                continue;
-            }
-
-            let Some(discr_sym) =
-                operand_to_sym(tcx, typing_env, body, discr, &sym_env.local_exprs, origin_ctx)
-            else {
-                continue;
-            };
-            let discr_ty = discr.ty(body, tcx);
-
-            if discr_ty.is_bool() {
-                if let Some(b_expr) = prover.lower_bool(&discr_sym) {
-                    if (*is_otherwise && vals.is_empty())
-                        || (vals.as_slice() == [1] && !*is_otherwise)
-                    {
-                        prover.assert_bool(&b_expr);
-                        prover.active_guard_descriptions.push(format!("{discr_sym:?} == true"));
-                    } else if vals.as_slice() == [0] && !*is_otherwise {
-                        prover.assert_bool(&b_expr.not());
-                        prover.active_guard_descriptions.push(format!("{discr_sym:?} == false"));
-                    }
-                }
-            } else if let Some(int_expr) = prover.lower_int(&discr_sym) {
-                if *is_otherwise && vals.is_empty() {
-                    for (excluded_val, _) in targets.iter() {
-                        if let Ok(iv) = i128::try_from(excluded_val) {
-                            let c = prover.int_const(iv);
-                            prover.assert_bool(&int_expr._eq(&c).not());
-                        }
-                    }
-                    prover.active_guard_descriptions.push(format!("{discr_sym:?} != excluded"));
-                } else if !vals.is_empty() && !*is_otherwise {
-                    let eqs: Vec<Bool<'z3>> = vals
-                        .iter()
-                        .filter_map(|v| i128::try_from(*v).ok())
-                        .map(|iv| int_expr._eq(&prover.int_const(iv)))
-                        .collect();
-                    if !eqs.is_empty() {
-                        let refs: Vec<&Bool<'z3>> = eqs.iter().collect();
-                        prover.assert_bool(&Bool::or(prover.ctx, &refs));
-                        prover.active_guard_descriptions.push(format!("{discr_sym:?} in {vals:?}"));
-                    }
-                }
-            }
-        }
-
-        prover
-    }
-}
-
 // ============================================================================
 // Dominating Prior Store Checker with Rule B1 Conservative Invalidation
 // ============================================================================
@@ -2008,7 +1451,7 @@ impl<'z3> Z3PathProver<'z3> {
 fn find_dominating_prior_store<'tcx>(
     tcx: TyCtxt<'tcx>,
     body: &Body<'tcx>,
-    sym_env: &MirSymbolicEnv<'tcx>,
+    fact_env: &MirFactEnv<'tcx>,
     site_bb: BasicBlock,
     site_stmt_idx: usize,
     target_origin: &str,
@@ -2021,7 +1464,7 @@ fn find_dominating_prior_store<'tcx>(
         return None;
     }
 
-    for store in &sym_env.store_sites {
+    for store in &fact_env.store_sites {
         if store.target_origin != norm_target
             || !store.is_valid_rust_value
             || store.stored_ty != Some(exp_ty)
@@ -2168,7 +1611,7 @@ fn terminator_invalidates_store<'tcx>(tcx: TyCtxt<'tcx>, kind: &TerminatorKind<'
 }
 
 // ============================================================================
-// Core Atomic Predicate Discharge Evaluator (Rules B1–B6, 6 Certificates)
+// Core Atomic Predicate Attribution Evaluator (Rules B1–B6, 5 Compiler Certificates)
 // ============================================================================
 
 #[allow(clippy::too_many_arguments)]
@@ -2179,10 +1622,9 @@ fn evaluate_atomic_predicate<'tcx>(
     pred: &AtomicPredicate,
     params: &[ParamInfo],
     param_tys: &[Ty<'tcx>],
-    root_body_ctx: Option<&(&'tcx Body<'tcx>, BodyOriginContext, MirSymbolicEnv<'tcx>)>,
+    root_body_ctx: Option<&(&'tcx Body<'tcx>, BodyOriginContext, MirFactEnv<'tcx>)>,
     body_def_ids: &HashMap<String, DefId>,
     site_bb: Option<BasicBlock>,
-    z3_prover: Option<&Z3PathProver<'_>>,
     struct_view: Option<&StructInvariantView>,
     has_params: bool,
     root_has_self: bool,
@@ -2222,7 +1664,7 @@ fn evaluate_atomic_predicate<'tcx>(
     };
 
     // Identify primary pointer/value operand for this obligation.
-    // CRITICAL: Only look up `sym_env.ptr_meta` in `root_body_ctx` when `obl.site.depth == 0`
+    // CRITICAL: Only look up `fact_env.ptr_meta` in `root_body_ctx` when `obl.site.depth == 0`
     // so callee local indices (e.g. `_5` at depth 1) never collide with root locals!
     let depth0_body_ctx = root_body_ctx.filter(|_| obl.site.depth == 0);
     let primary_op = select_primary_operand(obl, &pred.id);
@@ -2231,7 +1673,7 @@ fn evaluate_atomic_predicate<'tcx>(
         .unwrap_or("");
     let primary_local = primary_op.and_then(|o| extract_mir_local(&o.mir_expr));
     let ptr_meta = depth0_body_ctx
-        .and_then(|(_, _, sym_env)| primary_local.and_then(|l| sym_env.ptr_meta.get(&l)));
+        .and_then(|(_, _, fact_env)| primary_local.and_then(|l| fact_env.ptr_meta.get(&l)));
 
     // Resolve concrete pointee type strictly from the MIR body that OWNS `obl.site`
     // (root body at depth 0, or exact callee body from `body_def_ids` at depth > 0).
@@ -2248,18 +1690,19 @@ fn evaluate_atomic_predicate<'tcx>(
             .map(|did| tcx.optimized_mir(did))
     };
     let layout_owner_def_id = site_owner_def_id.unwrap_or(root_def_id);
-    let pointee_ty: Option<Ty<'tcx>> = resolve_obligation_pointee_ty(
-        tcx,
-        obl,
-        primary_op,
-        site_body,
-        ptr_meta,
-    );
+    let pointee_ty: Option<Ty<'tcx>> =
+        resolve_obligation_pointee_ty(tcx, obl, primary_op, site_body, ptr_meta);
     let pointee_layout = pointee_ty.and_then(|pt| layout_of_ty(tcx, layout_owner_def_id, pt));
-    let proven_zero_byte_ty =
-        pointee_ty.is_some_and(|pt| is_proven_zero_byte_pointee(tcx, layout_owner_def_id, pt));
-    let proven_align_one_ty =
-        pointee_ty.is_some_and(|pt| is_proven_align_one_pointee(tcx, layout_owner_def_id, pt));
+    let op_layout = primary_op.and_then(|o| o.layout.as_ref());
+    let proven_zero_byte_ty = pointee_ty
+        .is_some_and(|pt| ub_rules::is_proven_zero_byte_pointee(tcx, layout_owner_def_id, pt))
+        || op_layout.is_some_and(|l| l.is_zst);
+    let proven_align_one_ty = pointee_ty
+        .is_some_and(|pt| ub_rules::is_proven_align_one_pointee(tcx, layout_owner_def_id, pt))
+        || op_layout.is_some_and(|l| l.align_bytes == Some(1));
+    let pointee_align_bytes = pointee_layout
+        .map(|l| l.align.bytes())
+        .or_else(|| op_layout.and_then(|l| l.align_bytes));
 
     match pred.id.as_str() {
         // --------------------------------------------------------------------
@@ -2267,32 +1710,32 @@ fn evaluate_atomic_predicate<'tcx>(
         // --------------------------------------------------------------------
         "ptr_non_null" => {
             // Cert: StaticParamType — `&T`, `&mut T`, `Box<T>`, or `NonNull<T>` (Rule B2)
-            if let Some(op) = primary_op {
-                if op.wrapper_tags.iter().any(|t| {
-                    matches!(t.as_str(), "non_null" | "shared_ref" | "mut_ref")
-                }) {
-                    return discharged(
-                        "StaticParamType",
-                        format!(
-                            "Operand `{}` carries static non-null type `{}`.",
-                            op.entry_origin, op.ty
-                        ),
-                    );
-                }
+            if let Some(op) = primary_op
+                && op
+                    .wrapper_tags
+                    .iter()
+                    .any(|t| matches!(t.as_str(), "non_null" | "shared_ref" | "mut_ref"))
+            {
+                return discharged(
+                    "StaticParamType",
+                    format!(
+                        "Operand `{}` carries static non-null type `{}`.",
+                        op.entry_origin, op.ty
+                    ),
+                );
             }
-            if let Some((pidx, is_offset)) = ptr_meta.and_then(|m| m.param_source) {
-                if !is_offset
-                    && let Some(&pty) = param_tys.get(pidx)
-                    && is_statically_non_null_ty(tcx, pty)
-                {
-                    let pname = params.get(pidx).map(|p| p.name.as_str()).unwrap_or("_");
-                    return discharged(
-                        "StaticParamType",
-                        format!(
-                            "Pointer derives directly from statically non-null parameter `{pname}: {pty}`."
-                        ),
-                    );
-                }
+            if let Some((pidx, is_offset)) = ptr_meta.and_then(|m| m.param_source)
+                && !is_offset
+                && let Some(&pty) = param_tys.get(pidx)
+                && is_statically_non_null_ty(tcx, pty)
+            {
+                let pname = params.get(pidx).map(|p| p.name.as_str()).unwrap_or("_");
+                return discharged(
+                    "StaticParamType",
+                    format!(
+                        "Pointer derives directly from statically non-null parameter `{pname}: {pty}`."
+                    ),
+                );
             }
             // Cert: LocallyFreshSource
             if ptr_meta.is_some_and(|m| m.is_locally_fresh) {
@@ -2303,27 +1746,6 @@ fn evaluate_atomic_predicate<'tcx>(
                     ),
                 );
             }
-            // Cert: DominatingBranchZ3Unsat (`if p.is_null() { return None; }`)
-            if let Some(prover) = z3_prover {
-                let canon = ptr_meta
-                    .map(|m| m.canonical_origin.as_str())
-                    .unwrap_or(primary_origin);
-                if !canon.is_empty() {
-                    let goal = prover
-                        .ptr_addr_var(canon)
-                        ._eq(&prover.int_const(0))
-                        .not();
-                    if prover.implies(&goal) {
-                        return discharged(
-                            "DominatingBranchZ3Unsat",
-                            format!(
-                                "Z3 proved `addr({}) != 0` from dominating non-debug path guard(s).",
-                                normalize_ptr_origin(canon)
-                            ),
-                        );
-                    }
-                }
-            }
             // Cert: CheckedStructInvariant (Rule B5 & B6)
             if let Some(detail) = check_struct_invariant_for_ptr(
                 struct_view,
@@ -2333,45 +1755,47 @@ fn evaluate_atomic_predicate<'tcx>(
                 return discharged("CheckedStructInvariant", detail);
             }
 
-            residual("Pointer non-nullness is neither statically enforced nor implied by dominating guards.".to_string())
+            residual(
+                "Pointer non-nullness is not statically enforced by types, freshness, or closed struct invariants."
+                    .to_string(),
+            )
         }
 
         // --------------------------------------------------------------------
         // 2. `ptr_aligned` (Rule B2: ONLY statically known `align == 1`, NEVER `size == 0` or `dyn Trait`!)
         // --------------------------------------------------------------------
         "ptr_aligned" => {
-            // Cert: TypeLayoutIdentity (STRICT: statically known `align_of::<T>() == 1` ONLY;
-            // works for sized `u8`/`MaybeUninit<u8>` AND statically-aligned slice DSTs `[u8]`/`UninitSlice`,
-            // while excluding `dyn Trait` whose alignment is stored in the vtable).
             if proven_align_one_ty {
+                let ty_desc = pointee_ty
+                    .map(|t| t.to_string())
+                    .or_else(|| op_layout.map(|l| l.target_ty.clone()))
+                    .unwrap_or_default();
                 return discharged(
                     "TypeLayoutIdentity",
                     format!(
-                        "Pointee type `{}` has static `align_of == 1` (every address is trivially aligned).",
-                        pointee_ty.map(|t| t.to_string()).unwrap_or_default()
+                        "Pointee type `{ty_desc}` has static `align_of == 1` (every address is trivially aligned)."
                     ),
                 );
             }
             // Cert: StaticParamType (safe `&T`/`&mut T`/`Box<T>` ONLY — NEVER `NonNull<T>` per Rule B2!)
-            if let Some((pidx, is_offset)) = ptr_meta.and_then(|m| m.param_source) {
-                if !is_offset
-                    && let Some(&pty) = param_tys.get(pidx)
-                    && is_safe_ref_or_box_ty(pty)
-                    && align_compatible(ptr_meta.and_then(|m| m.source_align), pointee_layout.map(|l| l.align.bytes()))
-                {
-                    let pname = params.get(pidx).map(|p| p.name.as_str()).unwrap_or("_");
-                    return discharged(
-                        "StaticParamType",
-                        format!(
-                            "Pointer derives from safe reference/Box parameter `{pname}: {pty}` with compatible alignment."
-                        ),
-                    );
-                }
+            if let Some((pidx, is_offset)) = ptr_meta.and_then(|m| m.param_source)
+                && !is_offset
+                && let Some(&pty) = param_tys.get(pidx)
+                && is_safe_ref_or_box_ty(pty)
+                && align_compatible(ptr_meta.and_then(|m| m.source_align), pointee_align_bytes)
+            {
+                let pname = params.get(pidx).map(|p| p.name.as_str()).unwrap_or("_");
+                return discharged(
+                    "StaticParamType",
+                    format!(
+                        "Pointer derives from safe reference/Box parameter `{pname}: {pty}` with compatible alignment."
+                    ),
+                );
             }
             // Cert: LocallyFreshSource (stack variable of compatible alignment)
             if let Some(meta) = ptr_meta
                 && meta.is_locally_fresh
-                && align_compatible(meta.source_align, pointee_layout.map(|l| l.align.bytes()))
+                && align_compatible(meta.source_align, pointee_align_bytes)
             {
                 return discharged(
                     "LocallyFreshSource",
@@ -2400,51 +1824,45 @@ fn evaluate_atomic_predicate<'tcx>(
                     layout.align.bytes()
                 ));
             }
-            residual("Pointer alignment is not statically guaranteed (`align_of > 1` or generic `T`).".to_string())
+            residual(
+                "Pointer alignment is not statically guaranteed (`align_of > 1` or generic `T`)."
+                    .to_string(),
+            )
         }
 
         // --------------------------------------------------------------------
         // 3. `ptr_allocated_in_bounds`
         // --------------------------------------------------------------------
         "ptr_allocated_in_bounds" => {
-            // Cert: TypeLayoutIdentity ONLY for proven compile-time zero-byte pointees
-            // (sized ZSTs like `()`, `[u64; 0]`, or slices `[Zst]` whose element size is 0).
-            // Unsized slices with non-ZST elements (e.g. `[u8]`, `[MaybeUninit<u8>]`, `UninitSlice`)
-            // have `layout.size == 0` as head prefix ONLY and MUST NOT be discharged here!
             if proven_zero_byte_ty {
+                let ty_desc = pointee_ty
+                    .map(|t| t.to_string())
+                    .or_else(|| op_layout.map(|l| l.target_ty.clone()))
+                    .unwrap_or_default();
                 return discharged(
                     "TypeLayoutIdentity",
                     format!(
-                        "Pointee `{}` is statically zero-byte (`size_of == 0`); zero-byte access requires no live allocation.",
-                        pointee_ty.map(|t| t.to_string()).unwrap_or_default()
+                        "Pointee `{ty_desc}` is statically zero-byte (`size_of == 0`); zero-byte access requires no live allocation."
                     ),
                 );
             }
-            // Cert: DominatingBranchZ3Unsat when dynamic slice/count length is proven `== 0`.
-            if let Some(detail) = is_proven_zero_len_via_z3(
-                tcx,
-                depth0_body_ctx,
-                obl,
-                primary_op,
-                z3_prover,
-            ) {
-                return discharged("DominatingBranchZ3Unsat", detail);
+            if let Some(detail) = is_literal_zero_len(obl) {
+                return discharged("TypeLayoutIdentity", detail);
             }
             // Cert: StaticParamType (safe `&T`/`&mut T`/`Box<T>` without offset — NEVER `NonNull<T>`)
-            if let Some((pidx, is_offset)) = ptr_meta.and_then(|m| m.param_source) {
-                if !is_offset
-                    && let Some(&pty) = param_tys.get(pidx)
-                    && is_safe_ref_or_box_ty(pty)
-                    && !is_slice_ref_ty(pty)
-                {
-                    let pname = params.get(pidx).map(|p| p.name.as_str()).unwrap_or("_");
-                    return discharged(
-                        "StaticParamType",
-                        format!(
-                            "Pointer derives directly from safe reference/Box parameter `{pname}: {pty}`."
-                        ),
-                    );
-                }
+            if let Some((pidx, is_offset)) = ptr_meta.and_then(|m| m.param_source)
+                && !is_offset
+                && let Some(&pty) = param_tys.get(pidx)
+                && is_safe_ref_or_box_ty(pty)
+                && !is_slice_ref_ty(pty)
+            {
+                let pname = params.get(pidx).map(|p| p.name.as_str()).unwrap_or("_");
+                return discharged(
+                    "StaticParamType",
+                    format!(
+                        "Pointer derives directly from safe reference/Box parameter `{pname}: {pty}`."
+                    ),
+                );
             }
             // Cert: LocallyFreshSource
             if ptr_meta.is_some_and(|m| m.is_locally_fresh) {
@@ -2464,7 +1882,10 @@ fn evaluate_atomic_predicate<'tcx>(
                 return discharged("CheckedStructInvariant", detail);
             }
 
-            residual("Live allocation bounds are not statically proven for this pointer access.".to_string())
+            residual(
+                "Live allocation bounds are not statically proven for this pointer access."
+                    .to_string(),
+            )
         }
 
         // --------------------------------------------------------------------
@@ -2477,14 +1898,8 @@ fn evaluate_atomic_predicate<'tcx>(
                     "Zero-byte write (`size_of == 0`) is not a memory mutation.".to_string(),
                 );
             }
-            if let Some(detail) = is_proven_zero_len_via_z3(
-                tcx,
-                depth0_body_ctx,
-                obl,
-                primary_op,
-                z3_prover,
-            ) {
-                return discharged("DominatingBranchZ3Unsat", detail);
+            if let Some(detail) = is_literal_zero_len(obl) {
+                return discharged("TypeLayoutIdentity", detail);
             }
             if ptr_meta.is_some_and(|m| m.is_locally_fresh) {
                 return discharged(
@@ -2492,19 +1907,18 @@ fn evaluate_atomic_predicate<'tcx>(
                     "Local stack variable provides writable provenance.".to_string(),
                 );
             }
-            if let Some((pidx, is_offset)) = ptr_meta.and_then(|m| m.param_source) {
-                if !is_offset
-                    && let Some(&pty) = param_tys.get(pidx)
-                    && is_writable_ref_or_box_ty(tcx, pty)
-                {
-                    let pname = params.get(pidx).map(|p| p.name.as_str()).unwrap_or("_");
-                    return discharged(
-                        "StaticParamType",
-                        format!(
-                            "Parameter `{pname}: {pty}` statically provides writable provenance."
-                        ),
-                    );
-                }
+            if let Some((pidx, is_offset)) = ptr_meta.and_then(|m| m.param_source)
+                && !is_offset
+                && let Some(&pty) = param_tys.get(pidx)
+                && is_writable_ref_or_box_ty(tcx, pty)
+            {
+                let pname = params.get(pidx).map(|p| p.name.as_str()).unwrap_or("_");
+                return discharged(
+                    "StaticParamType",
+                    format!(
+                        "Parameter `{pname}: {pty}` statically provides writable provenance."
+                    ),
+                );
             }
             residual("Writable provenance must be ensured by caller.".to_string())
         }
@@ -2525,34 +1939,27 @@ fn evaluate_atomic_predicate<'tcx>(
                     "Pointee is statically zero-byte (`size_of == 0`); 0 bytes are read.".to_string(),
                 );
             }
-            if let Some(detail) = is_proven_zero_len_via_z3(
-                tcx,
-                depth0_body_ctx,
-                obl,
-                primary_op,
-                z3_prover,
-            ) {
-                return discharged("DominatingBranchZ3Unsat", detail);
+            if let Some(detail) = is_literal_zero_len(obl) {
+                return discharged("TypeLayoutIdentity", detail);
             }
             // Cert: StaticParamType (safe `&T`/`&mut T`/`Box<T>` where `T` is not `MaybeUninit`)
-            if let Some((pidx, is_offset)) = ptr_meta.and_then(|m| m.param_source) {
-                if !is_offset
-                    && let Some(&pty) = param_tys.get(pidx)
-                    && is_safe_ref_or_box_ty(pty)
-                    && !is_slice_ref_ty(pty)
-                    && extract_pointee_ty(tcx, pty).is_some_and(|pt| !is_maybe_uninit_ty(tcx, pt))
-                {
-                    let pname = params.get(pidx).map(|p| p.name.as_str()).unwrap_or("_");
-                    return discharged(
-                        "StaticParamType",
-                        format!(
-                            "Safe reference/Box parameter `{pname}: {pty}` statically guarantees initialized pointee."
-                        ),
-                    );
-                }
+            if let Some((pidx, is_offset)) = ptr_meta.and_then(|m| m.param_source)
+                && !is_offset
+                && let Some(&pty) = param_tys.get(pidx)
+                && is_safe_ref_or_box_ty(pty)
+                && !is_slice_ref_ty(pty)
+                && extract_pointee_ty(tcx, pty).is_some_and(|pt| !is_maybe_uninit_ty(tcx, pt))
+            {
+                let pname = params.get(pidx).map(|p| p.name.as_str()).unwrap_or("_");
+                return discharged(
+                    "StaticParamType",
+                    format!(
+                        "Safe reference/Box parameter `{pname}: {pty}` statically guarantees initialized pointee."
+                    ),
+                );
             }
             // Cert: DominatingPriorStore (with Rule B1 invalidation check + whole-object matching `pointee_ty`!)
-            if let (Some((body, _, sym_env)), Some(bb)) = (depth0_body_ctx, site_bb) {
+            if let (Some((body, _, fact_env)), Some(bb)) = (depth0_body_ctx, site_bb) {
                 let target = ptr_meta
                     .map(|m| m.canonical_origin.as_str())
                     .unwrap_or(primary_origin);
@@ -2560,7 +1967,7 @@ fn evaluate_atomic_predicate<'tcx>(
                     && let Some(detail) = find_dominating_prior_store(
                         tcx,
                         body,
-                        sym_env,
+                        fact_env,
                         bb,
                         obl.site.stmt_idx,
                         target,
@@ -2592,7 +1999,7 @@ fn evaluate_atomic_predicate<'tcx>(
             }
             // For loads: DominatingPriorStore writes a valid Rust value of matching type `T`.
             if obl.rule_id != "C3.1_TransmuteAndValidity"
-                && let (Some((body, _, sym_env)), Some(bb)) = (depth0_body_ctx, site_bb)
+                && let (Some((body, _, fact_env)), Some(bb)) = (depth0_body_ctx, site_bb)
             {
                 let target = ptr_meta
                     .map(|m| m.canonical_origin.as_str())
@@ -2601,7 +2008,7 @@ fn evaluate_atomic_predicate<'tcx>(
                     && let Some(detail) = find_dominating_prior_store(
                         tcx,
                         body,
-                        sym_env,
+                        fact_env,
                         bb,
                         obl.site.stmt_idx,
                         target,
@@ -2611,16 +2018,8 @@ fn evaluate_atomic_predicate<'tcx>(
                     return discharged("DominatingPriorStore", detail);
                 }
             }
-            // For transmute / validity casts (`u8 -> bool`, `u32 -> char`): Z3 range verification!
-            if obl.rule_id == "C3.1_TransmuteAndValidity"
-                && let Some(prover) = z3_prover
-                && let Some(detail) =
-                    check_z3_transmute_bit_validity(tcx, obl, root_body_ctx, site_bb, prover)
-            {
-                return discharged("DominatingBranchZ3Unsat", detail);
-            }
 
-            residual("Target type has restricted bit-validity invariants not proven by dominating guards.".to_string())
+            residual("Target type has restricted bit-validity invariants; verify any dominating guards or caller guarantees in Stage III.".to_string())
         }
 
         // --------------------------------------------------------------------
@@ -2643,10 +2042,6 @@ fn evaluate_atomic_predicate<'tcx>(
 
         // --------------------------------------------------------------------
         // 8. Aliasing & race-freedom predicates
-        //    Only non-escaping local stack allocations (`LocallyFreshSource`) are
-        //    discharged here. `CheckedStructInvariant` MUST NOT discharge `alias_*`
-        //    because receiver `&self`/`&mut self` cannot rule out multi-borrows
-        //    (e.g. `get_two_mut(i, j)`) or shared handles (`Arc`/`Bytes`).
         // --------------------------------------------------------------------
         "alias_no_conflict"
         | "alias_no_racing_write"
@@ -2665,49 +2060,35 @@ fn evaluate_atomic_predicate<'tcx>(
         // --------------------------------------------------------------------
         // 9. `assume_or_arith_bounds_hold` (`C6.1_UncheckedIntrinsic`)
         // --------------------------------------------------------------------
-        "assume_or_arith_bounds_hold" => {
-            if let Some(prover) = z3_prover
-                && let Some((body, origin_ctx, sym_env)) = depth0_body_ctx
-                && let Some(bb) = site_bb
-                && let Some(detail) =
-                    check_z3_unchecked_intrinsic(tcx, body, origin_ctx, sym_env, obl, bb, prover)
-            {
-                return discharged("DominatingBranchZ3Unsat", detail);
-            }
-            residual("Unchecked intrinsic/index/arithmetic precondition is not implied by dominating non-debug guards.".to_string())
-        }
+        "assume_or_arith_bounds_hold" => residual(
+            "Unchecked intrinsic/index/arithmetic precondition requires source-level guard review or Stage III Miri verification."
+                .to_string(),
+        ),
 
         // --------------------------------------------------------------------
         // 9b. `slice_byte_len_le_isize_max` (`C2.3_WidePtrMeta`)
         // --------------------------------------------------------------------
         "slice_byte_len_le_isize_max" => {
             if proven_zero_byte_ty {
+                let ty_desc = pointee_ty
+                    .map(|t| t.to_string())
+                    .or_else(|| op_layout.map(|l| l.target_ty.clone()))
+                    .unwrap_or_default();
                 return discharged(
                     "TypeLayoutIdentity",
                     format!(
-                        "Slice element `{}` is zero-sized (`size_of == 0`); `len * 0 <= isize::MAX` always holds.",
-                        pointee_ty.map(|t| t.to_string()).unwrap_or_default()
+                        "Slice element `{ty_desc}` is zero-sized (`size_of == 0`); `len * 0 <= isize::MAX` always holds."
                     ),
                 );
             }
-            if let Some(detail) = is_proven_zero_len_via_z3(
-                tcx,
-                depth0_body_ctx,
-                obl,
-                primary_op,
-                z3_prover,
-            ) {
-                return discharged("DominatingBranchZ3Unsat", detail);
+            if let Some(detail) = is_literal_zero_len(obl) {
+                return discharged("TypeLayoutIdentity", detail);
             }
             residual("Slice total byte size `len * size_of::<T>() <= isize::MAX` is not statically bounded.".to_string())
         }
 
         // --------------------------------------------------------------------
         // 9c. `target_feature_enabled` (`C6.2_TargetFeatureAndFnPtrAbi`)
-        //     Discharged via `CheckedStructInvariant` only for methods taking `self`
-        //     on a closed-encapsulation capability-token struct whose ALL constructors
-        //     guarantee every required target feature. Constructors / free functions
-        //     (`!root_has_self`) always remain residual.
         // --------------------------------------------------------------------
         "target_feature_enabled" => {
             if root_has_self
@@ -2740,7 +2121,7 @@ fn evaluate_atomic_predicate<'tcx>(
         // 10. All other predicates remain conservatively residual (Rule B1)
         // --------------------------------------------------------------------
         _ => residual(format!(
-            "Rule B1: No machine-checked Stage II certificate applies to predicate `{}`.",
+            "Rule B1: No compiler-fact Stage II certificate applies to predicate `{}`.",
             pred.id
         )),
     }
@@ -2765,338 +2146,140 @@ fn check_struct_invariant_for_ptr(
     ))
 }
 
-fn check_z3_transmute_bit_validity<'tcx>(
-    tcx: TyCtxt<'tcx>,
-    obl: &GuardedObligation,
-    root_body_ctx: Option<&(&'tcx Body<'tcx>, BodyOriginContext, MirSymbolicEnv<'tcx>)>,
-    site_bb: Option<BasicBlock>,
-    prover: &Z3PathProver<'_>,
-) -> Option<String> {
-    let (body, origin_ctx, sym_env) = root_body_ctx?;
-    let bb = site_bb?;
-    let typing_env = compat::typing_env_post_analysis(tcx, body.source.def_id());
-
-    // Locate the transmute source operand & destination type from the MIR site.
-    let (src_sym, dst_ty) = if obl.site.stmt_idx < body.basic_blocks[bb].statements.len() {
-        let stmt = &body.basic_blocks[bb].statements[obl.site.stmt_idx];
-        if let StatementKind::Assign(assign) = &stmt.kind
-            && let Rvalue::Cast(_, op, dty) = &assign.1
-        {
-            let sym = operand_to_sym(tcx, typing_env, body, op, &sym_env.local_exprs, origin_ctx)?;
-            (sym, *dty)
-        } else {
-            return None;
-        }
-    } else if let TerminatorKind::Call {
-        args, destination, ..
-    } = &body.basic_blocks[bb].rapx_terminator().kind
-    {
-        let arg0 = args.first()?;
-        let sym = operand_to_sym(
-            tcx,
-            typing_env,
-            body,
-            &arg0.node,
-            &sym_env.local_exprs,
-            origin_ctx,
-        )?;
-        let dty = body.local_decls[destination.local].ty;
-        (sym, dty)
+fn is_literal_zero_len(obl: &GuardedObligation) -> Option<String> {
+    let len_op = obl
+        .operands
+        .iter()
+        .find(|o| o.role == "count" || (obl.rule_id == "C2.3_WidePtrMeta" && o.role == "arg1"))?;
+    if len_op.entry_origin == "const:0_usize" || len_op.entry_origin == "const:0" {
+        Some(
+            "Constant count/length `0`; zero-byte access requires no live allocation.".to_string(),
+        )
     } else {
-        return None;
-    };
-
-    let int_val = prover.lower_int(&src_sym)?;
-    match dst_ty.kind() {
-        TyKind::Bool => {
-            let lo = int_val.ge(&prover.int_const(0));
-            let hi = int_val.le(&prover.int_const(1));
-            let goal = Bool::and(prover.ctx, &[&lo, &hi]);
-            if prover.implies(&goal) {
-                return Some(format!(
-                    "Z3 proved `0 <= {src_sym:?} <= 1` (valid `bool` bit pattern) from dominating non-debug guard(s)."
-                ));
-            }
-        }
-        TyKind::Char => {
-            let r1 = Bool::and(
-                prover.ctx,
-                &[
-                    &int_val.ge(&prover.int_const(0)),
-                    &int_val.le(&prover.int_const(0xD7FF)),
-                ],
-            );
-            let r2 = Bool::and(
-                prover.ctx,
-                &[
-                    &int_val.ge(&prover.int_const(0xE000)),
-                    &int_val.le(&prover.int_const(0x10FFFF)),
-                ],
-            );
-            let goal = Bool::or(prover.ctx, &[&r1, &r2]);
-            if prover.implies(&goal) {
-                return Some(format!(
-                    "Z3 proved `{src_sym:?}` is a valid Unicode scalar value (`char`) from dominating non-debug guard(s)."
-                ));
-            }
-        }
-        TyKind::Adt(adt, _) if tcx.def_path_str(adt.did()).contains("NonZero") => {
-            let goal = int_val._eq(&prover.int_const(0)).not();
-            if prover.implies(&goal) {
-                return Some(format!(
-                    "Z3 proved `{src_sym:?} != 0` (`NonZero` validity) from dominating non-debug guard(s)."
-                ));
-            }
-        }
-        _ => {}
+        None
     }
-    None
 }
 
-fn check_z3_unchecked_intrinsic<'tcx>(
-    tcx: TyCtxt<'tcx>,
-    body: &Body<'tcx>,
-    origin_ctx: &BodyOriginContext,
-    sym_env: &MirSymbolicEnv<'tcx>,
-    obl: &GuardedObligation,
-    bb: BasicBlock,
-    prover: &Z3PathProver<'_>,
-) -> Option<String> {
-    let typing_env = compat::typing_env_post_analysis(tcx, body.source.def_id());
+// ============================================================================
+// Stage II-B: Source-Level Projection & Candidate Contract Clauses
+// ============================================================================
 
-    // Case 1: Statement `NonDivergingIntrinsic::Assume(cond)` or lowered `BinOp::*Unchecked`
-    if obl.site.stmt_idx < body.basic_blocks[bb].statements.len() {
-        let stmt = &body.basic_blocks[bb].statements[obl.site.stmt_idx];
-        match &stmt.kind {
-            StatementKind::Intrinsic(intr) => {
-                if let rustc_middle::mir::NonDivergingIntrinsic::Assume(op) = &**intr {
-                    let sym = operand_to_sym(
-                        tcx,
-                        typing_env,
-                        body,
-                        op,
-                        &sym_env.local_exprs,
-                        origin_ctx,
-                    )?;
-                    let goal = prover.lower_bool(&sym)?;
-                    if prover.implies(&goal) {
-                        return Some(format!(
-                            "Z3 proved `assume({sym:?}) == true` from dominating non-debug guard(s)."
-                        ));
-                    }
-                }
-            }
-            StatementKind::Assign(assign) => {
-                if let Rvalue::BinaryOp(bop, pair) = &assign.1 {
-                    let lhs_ty = pair.0.ty(body, tcx);
-                    match bop {
-                        BinOp::ShlUnchecked | BinOp::ShrUnchecked => {
-                            let bit_width = int_bit_width(tcx, lhs_ty)?;
-                            let rhs_sym = operand_to_sym(
-                                tcx,
-                                typing_env,
-                                body,
-                                &pair.1,
-                                &sym_env.local_exprs,
-                                origin_ctx,
-                            )?;
-                            let rhs_int = prover.lower_int(&rhs_sym)?;
-                            let goal = Bool::and(
-                                prover.ctx,
-                                &[
-                                    &rhs_int.ge(&prover.int_const(0)),
-                                    &rhs_int.lt(&prover.int_const(bit_width)),
-                                ],
-                            );
-                            if prover.implies(&goal) {
-                                return Some(format!(
-                                    "Z3 proved `{bop:?}` shift amount `0 <= {rhs_sym:?} < {bit_width}` from dominating non-debug guard(s)."
-                                ));
-                            }
-                        }
-                        BinOp::AddUnchecked | BinOp::SubUnchecked | BinOp::MulUnchecked => {
-                            let (Some(lo), Some(hi)) = int_type_bounds(tcx, lhs_ty)? else {
-                                return None;
-                            };
-                            let lhs_sym = operand_to_sym(
-                                tcx,
-                                typing_env,
-                                body,
-                                &pair.0,
-                                &sym_env.local_exprs,
-                                origin_ctx,
-                            )?;
-                            let rhs_sym = operand_to_sym(
-                                tcx,
-                                typing_env,
-                                body,
-                                &pair.1,
-                                &sym_env.local_exprs,
-                                origin_ctx,
-                            )?;
-                            let lhs_int = prover.lower_int(&lhs_sym)?;
-                            let rhs_int = prover.lower_int(&rhs_sym)?;
-                            let res = match bop {
-                                BinOp::AddUnchecked => Int::add(prover.ctx, &[&lhs_int, &rhs_int]),
-                                BinOp::SubUnchecked => Int::sub(prover.ctx, &[&lhs_int, &rhs_int]),
-                                BinOp::MulUnchecked => Int::mul(prover.ctx, &[&lhs_int, &rhs_int]),
-                                _ => unreachable!(),
-                            };
-                            let goal = Bool::and(
-                                prover.ctx,
-                                &[&res.ge(&prover.int_const(lo)), &res.le(&prover.int_const(hi))],
-                            );
-                            if prover.implies(&goal) {
-                                return Some(format!(
-                                    "Z3 proved `{bop:?}` result within `[{lo}, {hi}]` (no overflow) from dominating non-debug guard(s)."
-                                ));
-                            }
-                        }
-                        _ => {}
-                    }
-                }
-            }
-            _ => {}
-        }
-        return None;
-    }
-
-    // Case 2: Call terminator (`get_unchecked*`, `assert_unchecked`, `unchecked_div`, `unchecked_shl/shr`)
-    let TerminatorKind::Call { func, args, .. } = &body.basic_blocks[bb].rapx_terminator().kind
-    else {
-        return None;
+fn format_layout_brief(layout: Option<&OperandLayoutInfo>) -> String {
+    let Some(l) = layout else {
+        return "layout=unknown".to_string();
     };
-    let callee_id = dep_callee_def_id(func)?;
-    let path = tcx.def_path_str(callee_id).to_ascii_lowercase();
+    if l.is_generic {
+        return format!("ty=`{}` (generic)", l.target_ty);
+    }
+    let size = match l.size_bytes {
+        Some(s) => format!("{s}B"),
+        None if !l.is_sized => "unsized".to_string(),
+        None => "?".to_string(),
+    };
+    let align = match l.align_bytes {
+        Some(a) => format!("{a}B"),
+        None => "dynamic".to_string(),
+    };
+    if l.is_zst {
+        format!("ty=`{}` (ZST, size=0B, align={align})", l.target_ty)
+    } else {
+        format!("ty=`{}` (size={size}, align={align})", l.target_ty)
+    }
+}
 
-    // 2a. `slice::get_unchecked` / `get_unchecked_mut(slice, idx)`
-    if path.contains("get_unchecked") && args.len() >= 2 {
-        let slice_sym = operand_to_sym(
-            tcx,
-            typing_env,
-            body,
-            &args[0].node,
-            &sym_env.local_exprs,
-            origin_ctx,
-        )?;
-        let idx_sym = operand_to_sym(
-            tcx,
-            typing_env,
-            body,
-            &args[1].node,
-            &sym_env.local_exprs,
-            origin_ctx,
-        )?;
-        let slice_len = prover.lower_int(&SymExpr::Len(Box::new(slice_sym.clone())))?;
-        let idx_int = prover.lower_int(&idx_sym)?;
-        let goal = Bool::and(
-            prover.ctx,
-            &[&idx_int.ge(&prover.int_const(0)), &idx_int.lt(&slice_len)],
-        );
-        if prover.implies(&goal) {
-            return Some(format!(
-                "Z3 proved `0 <= {idx_sym:?} < len({slice_sym:?})` from dominating non-debug guard(s)."
+fn build_mitigation_hints(
+    predicate_id: &str,
+    path_guard: &[String],
+    target_expr: &str,
+    layout: Option<&OperandLayoutInfo>,
+    self_field_source: Option<&(String, bool)>,
+    struct_view: Option<&StructInvariantView>,
+) -> Vec<String> {
+    let mut hints = Vec::new();
+    let norm_target = normalize_ptr_origin(target_expr);
+
+    if !path_guard.is_empty() {
+        let joined = path_guard.join(" && ");
+        let joined_lower = joined.to_ascii_lowercase();
+        let mut matched_specific = false;
+
+        if predicate_id == "ptr_non_null"
+            && (joined_lower.contains(".is_null()")
+                || joined_lower.contains("== 0")
+                || joined_lower.contains("!= 0"))
+        {
+            hints.push(format!(
+                "Dominating guard checks nullability ({joined}); verify whether `{norm_target}` is guaranteed non-null on this branch."
+            ));
+            matched_specific = true;
+        } else if predicate_id == "assume_or_arith_bounds_hold"
+            && (joined_lower.contains(".len()")
+                || ["lt ", "le ", "gt ", "ge ", "eq ", "ne ", "<", "<=", ">", ">=", "==", "!="]
+                    .iter()
+                    .any(|op| joined_lower.contains(op)))
+        {
+            hints.push(format!(
+                "Dominating guard contains a bounds/comparison check ({joined}); confirm it implies the unchecked operation's precondition."
+            ));
+            matched_specific = true;
+        } else if predicate_id == "val_bit_valid"
+            && (!norm_target.is_empty() && joined.contains(&norm_target))
+        {
+            hints.push(format!(
+                "Dominating guard constrains `{norm_target}` ({joined}); verify it restricts bits to valid values of the target type."
+            ));
+            matched_specific = true;
+        } else if matches!(
+            predicate_id,
+            "ptr_allocated_in_bounds"
+                | "ptr_writable_provenance"
+                | "mem_initialized"
+                | "slice_byte_len_le_isize_max"
+        ) && (joined_lower.contains("len")
+            || joined_lower.contains("count")
+            || joined_lower.contains("is_empty")
+            || joined_lower.contains("== 0"))
+        {
+            hints.push(format!(
+                "Dominating guard checks length/emptiness ({joined}); confirm whether zero-length access is excluded or exempted on this path."
+            ));
+            matched_specific = true;
+        }
+
+        if !matched_specific {
+            hints.push(format!(
+                "Site is guarded by `{joined}`; Stage III should decide whether this guard discharges `{predicate_id}`."
             ));
         }
     }
 
-    // 2b. `hint::assert_unchecked(cond)`
-    if path.contains("assert_unchecked") && !args.is_empty() {
-        let cond_sym = operand_to_sym(
-            tcx,
-            typing_env,
-            body,
-            &args[0].node,
-            &sym_env.local_exprs,
-            origin_ctx,
-        )?;
-        let goal = prover.lower_bool(&cond_sym)?;
-        if prover.implies(&goal) {
-            return Some(format!(
-                "Z3 proved `assert_unchecked({cond_sym:?}) == true` from dominating non-debug guard(s)."
+    if let Some((fname, is_offset)) = self_field_source {
+        if *is_offset {
+            hints.push(format!(
+                "Pointer derives from `self.{fname}` plus offset arithmetic; translate internal field bounds into public API invariants."
+            ));
+        } else if struct_view.is_some_and(|v| v.encapsulation_closed) {
+            hints.push(format!(
+                "Pointer derives from private field `self.{fname}` on closed struct; check `struct_invariant_view` for constructor/mutator guarantees."
             ));
         }
     }
 
-    // 2c. `unchecked_shl` / `unchecked_shr` (`0 <= rhs < bit_width`)
-    if (path.contains("unchecked_shl") || path.contains("unchecked_shr")) && args.len() >= 2 {
-        let lhs_ty = args[0].node.ty(body, tcx);
-        let bit_width = int_bit_width(tcx, lhs_ty)?;
-        let rhs_sym = operand_to_sym(
-            tcx,
-            typing_env,
-            body,
-            &args[1].node,
-            &sym_env.local_exprs,
-            origin_ctx,
-        )?;
-        let rhs_int = prover.lower_int(&rhs_sym)?;
-        let goal = Bool::and(
-            prover.ctx,
-            &[
-                &rhs_int.ge(&prover.int_const(0)),
-                &rhs_int.lt(&prover.int_const(bit_width)),
-            ],
-        );
-        if prover.implies(&goal) {
-            return Some(format!(
-                "Z3 proved shift amount `0 <= {rhs_sym:?} < {bit_width}` from dominating non-debug guard(s)."
-            ));
-        }
-    }
-
-    // 2d. `unchecked_add` / `unchecked_sub` / `unchecked_mul` (`lo <= lhs op rhs <= hi`)
-    if (path.contains("unchecked_add")
-        || path.contains("unchecked_sub")
-        || path.contains("unchecked_mul"))
-        && args.len() >= 2
+    if let Some(l) = layout
+        && l.is_generic
+        && matches!(
+            predicate_id,
+            "ptr_aligned" | "ptr_allocated_in_bounds" | "mem_initialized"
+        )
     {
-        let lhs_ty = args[0].node.ty(body, tcx);
-        let (Some(lo), Some(hi)) = int_type_bounds(tcx, lhs_ty)? else {
-            return None;
-        };
-        let lhs_sym = operand_to_sym(
-            tcx,
-            typing_env,
-            body,
-            &args[0].node,
-            &sym_env.local_exprs,
-            origin_ctx,
-        )?;
-        let rhs_sym = operand_to_sym(
-            tcx,
-            typing_env,
-            body,
-            &args[1].node,
-            &sym_env.local_exprs,
-            origin_ctx,
-        )?;
-        let lhs_int = prover.lower_int(&lhs_sym)?;
-        let rhs_int = prover.lower_int(&rhs_sym)?;
-        let res = if path.contains("unchecked_add") {
-            Int::add(prover.ctx, &[&lhs_int, &rhs_int])
-        } else if path.contains("unchecked_sub") {
-            Int::sub(prover.ctx, &[&lhs_int, &rhs_int])
-        } else {
-            Int::mul(prover.ctx, &[&lhs_int, &rhs_int])
-        };
-        let goal = Bool::and(
-            prover.ctx,
-            &[&res.ge(&prover.int_const(lo)), &res.le(&prover.int_const(hi))],
+        hints.push(
+            "Operand type is generic; explicitly check ZST (`size_of::<T>() == 0`) and `len == 0` boundary exemptions."
+                .to_string(),
         );
-        if prover.implies(&goal) {
-            return Some(format!(
-                "Z3 proved `{path}` result within `[{lo}, {hi}]` (no overflow) from dominating non-debug guard(s)."
-            ));
-        }
     }
 
-    None
+    hints
 }
-
-// ============================================================================
-// Stage II-B: Backward Def-Use MIR Slicing & Candidate Contract Clauses
-// ============================================================================
 
 /// Merge repeated residual / conditional_residual clauses from loop/branch sites
 /// sharing the same `(rule_id, predicate_id, slot_id, normalized_target, extra_discriminator)`
@@ -3122,6 +2305,9 @@ fn build_grouped_residual_clauses(
         obligation_ids: Vec<String>,
         clause_ids: Vec<String>,
         distinct_guards: BTreeSet<String>,
+        source_snippets: BTreeSet<String>,
+        operand_layout: Option<OperandLayoutInfo>,
+        mitigation_hints: BTreeSet<String>,
     }
 
     type GroupKey = (String, String, Option<String>, String, String);
@@ -3174,6 +2360,9 @@ fn build_grouped_residual_clauses(
                 obligation_ids: Vec::new(),
                 clause_ids: Vec::new(),
                 distinct_guards: BTreeSet::new(),
+                source_snippets: BTreeSet::new(),
+                operand_layout: None,
+                mitigation_hints: BTreeSet::new(),
             });
             new_idx
         };
@@ -3195,6 +2384,20 @@ fn build_grouped_residual_clauses(
         }
         if !acc.clause_ids.contains(&clause.clause_id) {
             acc.clause_ids.push(clause.clause_id.clone());
+        }
+        if let Some(snip) = &clause.source_snippet
+            && acc.source_snippets.len() < 5
+        {
+            acc.source_snippets.insert(snip.clone());
+        }
+        if acc.operand_layout.is_none() && clause.operand_layout.is_some() {
+            acc.operand_layout = clause.operand_layout.clone();
+        }
+        for hint in &clause.mitigation_hints {
+            if acc.mitigation_hints.len() >= 6 {
+                break;
+            }
+            acc.mitigation_hints.insert(hint.clone());
         }
     }
 
@@ -3244,20 +2447,27 @@ fn build_grouped_residual_clauses(
                 clause_ids: acc.clause_ids,
                 distinct_guards,
                 representative_formula,
+                source_snippets: acc.source_snippets.into_iter().collect(),
+                operand_layout: acc.operand_layout,
+                mitigation_hints: acc.mitigation_hints.into_iter().collect(),
             }
         })
         .collect()
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_candidate_contract_clause<'tcx>(
     clause_id: String,
     obl: &GuardedObligation,
     pred: &AtomicPredicate,
     verdict: &PredicateVerdict,
     tcx: TyCtxt<'tcx>,
-    root_body_ctx: Option<&(&'tcx Body<'tcx>, BodyOriginContext, MirSymbolicEnv<'tcx>)>,
+    root_def_id: DefId,
+    root_body_ctx: Option<&(&'tcx Body<'tcx>, BodyOriginContext, MirFactEnv<'tcx>)>,
+    body_def_ids: &HashMap<String, DefId>,
     site_bb: Option<BasicBlock>,
     private_self_fields: &HashSet<String>,
+    struct_view: Option<&StructInvariantView>,
 ) -> CandidateContractClause {
     let primary_op = select_primary_operand(obl, &pred.id);
     let target_expr = primary_op
@@ -3275,8 +2485,7 @@ fn build_candidate_contract_clause<'tcx>(
     // Check if any operand or target expression references a private field on `self`.
     let mentions_private_self_field = private_self_fields.iter().any(|fname| {
         let pat = format!(".{fname}");
-        target_expr.contains(&pat)
-            || bound_entry_targets.iter().any(|t| t.contains(&pat))
+        target_expr.contains(&pat) || bound_entry_targets.iter().any(|t| t.contains(&pat))
     });
 
     let condition = format!("{}({})", pred.id, target_expr);
@@ -3295,6 +2504,55 @@ fn build_candidate_contract_clause<'tcx>(
         )]
     };
 
+    let depth0_body_ctx = root_body_ctx.filter(|_| obl.site.depth == 0);
+    let primary_local = primary_op.and_then(|o| extract_mir_local(&o.mir_expr));
+    let ptr_meta = depth0_body_ctx
+        .and_then(|(_, _, fact_env)| primary_local.and_then(|l| fact_env.ptr_meta.get(&l)));
+    let operand_layout = primary_op
+        .and_then(|o| o.layout.clone())
+        .or_else(|| {
+            let owner = if obl.site.depth == 0 {
+                root_def_id
+            } else {
+                body_def_ids
+                    .get(&obl.site.caller_def_path)
+                    .copied()
+                    .unwrap_or(root_def_id)
+            };
+            let site_body = if obl.site.depth == 0 {
+                root_body_ctx.map(|(b, _, _)| *b)
+            } else {
+                body_def_ids
+                    .get(&obl.site.caller_def_path)
+                    .copied()
+                    .filter(|&did| tcx.is_mir_available(did))
+                    .map(|did| tcx.optimized_mir(did))
+            };
+            resolve_obligation_pointee_ty(tcx, obl, primary_op, site_body, ptr_meta)
+                .map(|pt| ub_rules::compute_operand_layout(tcx, owner, pt))
+        });
+
+    let source_snippet = obl.site.source_snippet.clone();
+    let site_desc = source_snippet
+        .as_deref()
+        .unwrap_or(obl.site.mir_syntax.as_str());
+    let rust_explanation = Some(format!(
+        "At `{site_desc}` ({}), `{}` must satisfy `{}` ({}): {}",
+        obl.rule_id,
+        target_expr,
+        pred.id,
+        format_layout_brief(operand_layout.as_ref()),
+        pred.desc
+    ));
+    let mitigation_hints = build_mitigation_hints(
+        &pred.id,
+        &verdict.path_guard,
+        &target_expr,
+        operand_layout.as_ref(),
+        ptr_meta.and_then(|m| m.self_field_source.as_ref()),
+        struct_view,
+    );
+
     CandidateContractClause {
         clause_id,
         obligation_id: obl.obligation_id.clone(),
@@ -3307,6 +2565,10 @@ fn build_candidate_contract_clause<'tcx>(
         mentions_private_self_field,
         candidate_formula,
         mir_slice,
+        source_snippet,
+        rust_explanation,
+        operand_layout,
+        mitigation_hints,
     }
 }
 
@@ -3567,123 +2829,6 @@ fn resolve_obligation_pointee_ty<'tcx>(
     None
 }
 
-/// Find the dynamically-sized tail of a Rust type (following the last field of a struct/tuple).
-fn unsized_tail_ty<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>, depth: usize) -> Option<Ty<'tcx>> {
-    if depth > 8 {
-        return None;
-    }
-    match ty.kind() {
-        TyKind::Slice(_) | TyKind::Str | TyKind::Dynamic(..) | TyKind::Foreign(_) => Some(ty),
-        TyKind::Tuple(elems) => elems
-            .last()
-            .and_then(|last| unsized_tail_ty(tcx, *last, depth + 1)),
-        TyKind::Adt(adt, args) if adt.is_struct() => adt
-            .non_enum_variant()
-            .fields
-            .raw
-            .last()
-            .and_then(|f| unsized_tail_ty(tcx, f.ty(tcx, *args).skip_norm_wip(), depth + 1)),
-        _ => None,
-    }
-}
-
-/// Sound zero-byte check: returns `true` ONLY if the total accessed byte size of `ty` is
-/// provably `0` at compile time:
-/// - Sized compile-time ZST (`layout.is_sized() && layout.size.bytes() == 0`, e.g. `()`, `[u64; 0]`), OR
-/// - Unsized slice-tailed DST whose sized head is 0 bytes AND slice element is itself a compile-time ZST
-///   (e.g. `[()]`, `struct Wrap([()])`).
-///
-/// Unsized slices with non-ZST elements (e.g. `[u8]`, `[MaybeUninit<u8>]`, `str`, `UninitSlice`)
-/// or `dyn Trait` ALWAYS return `false`, even though `rustc_abi::Layout::size` reports `0` for their
-/// sized head prefix!
-fn is_proven_zero_byte_pointee<'tcx>(tcx: TyCtxt<'tcx>, owner_def_id: DefId, ty: Ty<'tcx>) -> bool {
-    let Some(layout) = layout_of_ty(tcx, owner_def_id, ty) else {
-        return false;
-    };
-    if layout.is_sized() {
-        return layout.size.bytes() == 0;
-    }
-    // Unsized DST: sized prefix must be 0 AND tail must be a `[Elem]` whose `Elem` is a proven ZST.
-    if layout.size.bytes() != 0 {
-        return false;
-    }
-    match unsized_tail_ty(tcx, ty, 0).map(|t| t.kind()) {
-        Some(TyKind::Slice(elem)) => is_proven_zero_byte_pointee(tcx, owner_def_id, *elem),
-        _ => false,
-    }
-}
-
-/// Sound alignment-1 check: returns `true` ONLY when `align_of::<ty>() == 1` is statically known.
-/// Accepts sized types (`u8`, `MaybeUninit<u8>`) and slice-tailed DSTs (`[u8]`, `[MaybeUninit<u8>]`,
-/// `str`, `UninitSlice`), while rejecting `dyn Trait` (whose alignment is dynamic in the vtable).
-fn is_proven_align_one_pointee<'tcx>(tcx: TyCtxt<'tcx>, owner_def_id: DefId, ty: Ty<'tcx>) -> bool {
-    let Some(layout) = layout_of_ty(tcx, owner_def_id, ty) else {
-        return false;
-    };
-    if layout.is_unsized()
-        && matches!(
-            unsized_tail_ty(tcx, ty, 0).map(|t| t.kind()),
-            Some(TyKind::Dynamic(..) | TyKind::Foreign(_)) | None
-        )
-    {
-        return false;
-    }
-    layout.align.bytes() == 1
-}
-
-/// Check via Z3 whether a dynamic slice/count length for `obl` is provably `0` along the
-/// dominating path (e.g., `if len == 0`, `if slice.is_empty()`, or literal `0_usize`).
-fn is_proven_zero_len_via_z3<'tcx>(
-    tcx: TyCtxt<'tcx>,
-    depth0_body_ctx: Option<&(&'tcx Body<'tcx>, BodyOriginContext, MirSymbolicEnv<'tcx>)>,
-    obl: &GuardedObligation,
-    primary_op: Option<&BoundOperand>,
-    z3_prover: Option<&Z3PathProver<'_>>,
-) -> Option<String> {
-    let (body, origin_ctx, sym_env) = depth0_body_ctx?;
-    let prover = z3_prover?;
-    let _ = (tcx, body, origin_ctx);
-
-    // 1. Explicit length/count operand (`count` in CopyNonOverlapping, or `arg1` in `from_raw_parts*`).
-    if let Some(len_op) = obl
-        .operands
-        .iter()
-        .find(|o| o.role == "count" || (obl.rule_id == "C2.3_WidePtrMeta" && o.role == "arg1"))
-    {
-        if let Some(loc) = extract_mir_local(&len_op.mir_expr)
-            && let Some(len_sym) = sym_env.local_exprs.get(&loc)
-            && let Some(len_int) = prover.lower_int(len_sym)
-            && prover.implies(&len_int._eq(&prover.int_const(0)))
-        {
-            return Some(format!(
-                "Z3 proved dynamic count/length `{}` == 0 along dominating guard(s); zero-byte access requires no live allocation.",
-                len_op.entry_origin
-            ));
-        }
-        if len_op.entry_origin == "const:0_usize" || len_op.entry_origin == "const:0" {
-            return Some(
-                "Constant count/length `0`; zero-byte access requires no live allocation."
-                    .to_string(),
-            );
-        }
-    }
-
-    // 2. Slice pointer deref (`*mut [T]` / `*const [T]` / `&[T]`): check if Z3 proves `len(ptr) == 0`.
-    if let Some(op) = primary_op
-        && let Some(loc) = extract_mir_local(&op.mir_expr)
-        && let Some(ptr_sym) = sym_env.local_exprs.get(&loc)
-        && let Some(len_int) = prover.lower_int(&SymExpr::Len(Box::new(ptr_sym.clone())))
-        && prover.implies(&len_int._eq(&prover.int_const(0)))
-    {
-        return Some(format!(
-            "Z3 proved slice length `len({}) == 0` along dominating guard(s); zero-byte access requires no live allocation.",
-            op.entry_origin
-        ));
-    }
-
-    None
-}
-
 fn resolve_transmute_src_ty<'tcx>(
     tcx: TyCtxt<'tcx>,
     obl: &GuardedObligation,
@@ -3793,19 +2938,6 @@ fn align_compatible(src_align: Option<u64>, dst_align: Option<u64>) -> bool {
     }
 }
 
-fn int_bit_width<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>) -> Option<i128> {
-    let ptr_bits = tcx.data_layout.pointer_size().bits() as i128;
-    match ty.kind() {
-        TyKind::Int(IntTy::I8) | TyKind::Uint(UintTy::U8) => Some(8),
-        TyKind::Int(IntTy::I16) | TyKind::Uint(UintTy::U16) => Some(16),
-        TyKind::Int(IntTy::I32) | TyKind::Uint(UintTy::U32) => Some(32),
-        TyKind::Int(IntTy::I64) | TyKind::Uint(UintTy::U64) => Some(64),
-        TyKind::Int(IntTy::I128) | TyKind::Uint(UintTy::U128) => Some(128),
-        TyKind::Int(IntTy::Isize) | TyKind::Uint(UintTy::Usize) => Some(ptr_bits),
-        _ => None,
-    }
-}
-
 // ============================================================================
 // Unit Tests
 // ============================================================================
@@ -3815,27 +2947,56 @@ mod tests {
     use super::*;
 
     #[test]
-    fn z3_prover_discharges_and_refutes_constraints() {
-        let cfg = Config::new();
-        let ctx = Context::new(&cfg);
-        let prover = Z3PathProver::new(&ctx);
+    fn mitigation_hints_and_explanation_for_guarded_predicates() {
+        let null_hints = build_mitigation_hints(
+            "ptr_non_null",
+            &["param:0(p).is_null() == false".to_string()],
+            "param:0(p).cast()",
+            None,
+            None,
+            None,
+        );
+        assert!(null_hints.iter().any(|h| h.contains("nullability")));
 
-        // Assert `u8` bounds `0 <= b <= 255` and dominating guard `b <= 1`.
-        prover.assert_var_bounds("param:0(b)", (Some(0), Some(255)));
-        let b = prover.int_var("param:0(b)");
-        prover.assert_bool(&b.le(&prover.int_const(1)));
+        let bounds_hints = build_mitigation_hints(
+            "assume_or_arith_bounds_hold",
+            &["(param:1(i) Lt param:0(s).len()) == true".to_string()],
+            "param:1(i)",
+            None,
+            None,
+            None,
+        );
+        assert!(bounds_hints.iter().any(|h| h.contains("bounds/comparison")));
 
-        // Goal: `0 <= b && b <= 1` -> UNSAT negation -> implies == true.
-        let valid_bool = Bool::and(&ctx, &[&b.ge(&prover.int_const(0)), &b.le(&prover.int_const(1))]);
-        assert!(prover.implies(&valid_bool));
+        let generic_layout = OperandLayoutInfo {
+            target_ty: "T".to_string(),
+            is_sized: false,
+            size_bytes: None,
+            align_bytes: None,
+            is_zst: false,
+            is_generic: true,
+        };
+        let gen_hints = build_mitigation_hints(
+            "ptr_aligned",
+            &[],
+            "param:0(ptr)",
+            Some(&generic_layout),
+            None,
+            None,
+        );
+        assert!(gen_hints.iter().any(|h| h.contains("ZST")));
+    }
 
-        // Unrelated pointer non-null goal (`addr::p != 0`) -> NOT implied (Rule B3).
-        let ptr_non_null = prover.ptr_addr_var("param:1(p)")._eq(&prover.int_const(0)).not();
-        assert!(!prover.implies(&ptr_non_null));
-
-        // Now assert `!(p.is_null())` -> `ptr_non_null` IS implied.
-        prover.assert_bool(&ptr_non_null);
-        assert!(prover.implies(&ptr_non_null));
+    #[test]
+    fn append_offset_origin_is_idempotent() {
+        assert_eq!(
+            ub_rules::append_offset_origin("param:0(start)"),
+            "param:0(start)+offset"
+        );
+        assert_eq!(
+            ub_rules::append_offset_origin("param:0(start)+offset"),
+            "param:0(start)+offset"
+        );
     }
 
     #[test]
@@ -3922,6 +3083,7 @@ mod tests {
                     bb: bb.to_string(),
                     stmt_idx: idx,
                     span: span.to_string(),
+                    source_snippet: Some("*x".to_string()),
                     mir_syntax: "*p".to_string(),
                 },
                 guard: GuardConditionInfo::default(),
@@ -3945,6 +3107,14 @@ mod tests {
             make_obl("obl_1", "C1.3_UnalignedLoadStore", "bb2", 3, "src/lib.rs:20"),
             make_obl("obl_2", "C1.3_UnalignedLoadStore", "bb2", 4, "src/lib.rs:21"),
         ];
+        let u32_layout = OperandLayoutInfo {
+            target_ty: "u32".to_string(),
+            is_sized: true,
+            size_bytes: Some(4),
+            align_bytes: Some(4),
+            is_zst: false,
+            is_generic: false,
+        };
         let clauses = vec![
             CandidateContractClause {
                 clause_id: "c0".to_string(),
@@ -3958,6 +3128,10 @@ mod tests {
                 mentions_private_self_field: false,
                 candidate_formula: "(len >= 4) => ptr_non_null(param:0(x).cast())".to_string(),
                 mir_slice: vec![],
+                source_snippet: Some("x.read_unaligned()".to_string()),
+                rust_explanation: Some("read x".to_string()),
+                operand_layout: Some(u32_layout.clone()),
+                mitigation_hints: vec!["check null".to_string()],
             },
             CandidateContractClause {
                 clause_id: "c1".to_string(),
@@ -3971,6 +3145,10 @@ mod tests {
                 mentions_private_self_field: false,
                 candidate_formula: "(len >= 8) => ptr_non_null(param:0(x))".to_string(),
                 mir_slice: vec![],
+                source_snippet: Some("ptr::read_unaligned(x)".to_string()),
+                rust_explanation: Some("read x".to_string()),
+                operand_layout: Some(u32_layout),
+                mitigation_hints: vec!["check null".to_string(), "check len".to_string()],
             },
             CandidateContractClause {
                 clause_id: "c2".to_string(),
@@ -3984,6 +3162,10 @@ mod tests {
                 mentions_private_self_field: false,
                 candidate_formula: "(len >= 8) => ptr_non_null(param:1(y).cast())".to_string(),
                 mir_slice: vec![],
+                source_snippet: None,
+                rust_explanation: None,
+                operand_layout: None,
+                mitigation_hints: vec![],
             },
         ];
 
@@ -3993,6 +3175,12 @@ mod tests {
         assert_eq!(grouped[0].site_count, 2);
         assert_eq!(grouped[0].obligation_ids, vec!["obl_0", "obl_1"]);
         assert_eq!(grouped[0].distinct_guards.len(), 2);
+        assert_eq!(grouped[0].source_snippets.len(), 2);
+        assert_eq!(
+            grouped[0].operand_layout.as_ref().and_then(|l| l.size_bytes),
+            Some(4)
+        );
+        assert_eq!(grouped[0].mitigation_hints.len(), 2);
         assert_eq!(grouped[1].target_expr, "param:1(y)");
         assert_eq!(grouped[1].site_count, 1);
     }

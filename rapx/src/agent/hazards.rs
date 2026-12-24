@@ -111,6 +111,7 @@ struct BfsFrame<'tcx> {
     args: GenericArgsRef<'tcx>,
     depth: usize,
     inherited_features: BTreeSet<String>,
+    param_origins: Vec<String>,
 }
 
 const MAX_BFS_INSTANCES: usize = 256;
@@ -208,6 +209,7 @@ pub fn analyze_mir_hazards<'tcx>(
                 bb: "entry".to_string(),
                 stmt_idx: 0,
                 span: ub_rules::format_span(tcx, tcx.def_span(root_def_id)),
+                source_snippet: ub_rules::format_source_snippet(tcx, tcx.def_span(root_def_id)),
                 mir_syntax: format!("#[target_feature(enable = \"{feat_list}\")]"),
             },
             GuardConditionInfo::default(),
@@ -246,25 +248,37 @@ pub fn analyze_mir_hazards<'tcx>(
 
     let root_typing_env = compat::typing_env_post_analysis(tcx, root_def_id);
     let root_args = GenericArgs::identity_for_item(tcx, root_def_id);
+    let root_param_origins: Vec<String> = (0..root_param_names.len())
+        .map(|i| {
+            let n = root_param_names
+                .get(i)
+                .filter(|s| !s.is_empty())
+                .map(String::as_str)
+                .unwrap_or("_");
+            format!("param:{i}({n})")
+        })
+        .collect();
     let mut queue: VecDeque<BfsFrame<'tcx>> = VecDeque::new();
-    let mut visited: HashSet<(DefId, GenericArgsRef<'tcx>)> = HashSet::new();
+    let mut visited: HashSet<(DefId, GenericArgsRef<'tcx>, Vec<String>)> = HashSet::new();
     let mut visited_per_def_id: HashMap<DefId, usize> = HashMap::new();
     queue.push_back(BfsFrame {
         def_id: root_def_id,
         args: root_args,
         depth: 0,
         inherited_features: BTreeSet::new(),
+        param_origins: root_param_origins.clone(),
     });
-    visited.insert((root_def_id, root_args));
+    visited.insert((root_def_id, root_args, root_param_origins));
     visited_per_def_id.insert(root_def_id, 1);
 
     let enqueue_target = |queue: &mut VecDeque<BfsFrame<'tcx>>,
-                          visited: &mut HashSet<(DefId, GenericArgsRef<'tcx>)>,
+                          visited: &mut HashSet<(DefId, GenericArgsRef<'tcx>, Vec<String>)>,
                           visited_per_def_id: &mut HashMap<DefId, usize>,
                           target_did: DefId,
                           candidate_args: Option<GenericArgsRef<'tcx>>,
                           next_depth: usize,
-                          features: &BTreeSet<String>| {
+                          features: &BTreeSet<String>,
+                          param_origins: Vec<String>| {
         if visited.len() >= MAX_BFS_INSTANCES {
             return;
         }
@@ -276,13 +290,14 @@ pub fn analyze_mir_hazards<'tcx>(
         if count >= MAX_BFS_PER_DEF_ID {
             return;
         }
-        if visited.insert((target_did, next_args)) {
+        if visited.insert((target_did, next_args, param_origins.clone())) {
             *visited_per_def_id.entry(target_did).or_insert(0) += 1;
             queue.push_back(BfsFrame {
                 def_id: target_did,
                 args: next_args,
                 depth: next_depth,
                 inherited_features: features.clone(),
+                param_origins,
             });
         }
     };
@@ -301,7 +316,8 @@ pub fn analyze_mir_hazards<'tcx>(
         let predecessors = body.basic_blocks.predecessors();
         let box_derefs = ub_rules::box_deref_transmute_locals(body);
         let debug_assert_ranges = ub_rules::collect_debug_assert_callsite_ranges(tcx, body);
-        let origin_ctx = ub_rules::build_body_origin_context(tcx, body, depth, root_param_names);
+        let origin_ctx =
+            ub_rules::build_body_origin_context(tcx, body, depth, &frame.param_origins);
         let mut effective_features: BTreeSet<String> = frame.inherited_features;
         effective_features.extend(ub_rules::fn_all_target_features(tcx, cur_def_id));
         let typing_env = compat::typing_env_post_analysis(tcx, cur_def_id);
@@ -317,6 +333,34 @@ pub fn analyze_mir_hazards<'tcx>(
                     EarlyBinder::bind(tcx, raw_args),
                 )
                 .unwrap_or(instantiated)
+        };
+        let subst_ty = |ty: Ty<'tcx>| -> Ty<'tcx> {
+            cur_inst
+                .try_instantiate_mir_and_normalize_erasing_regions(
+                    tcx,
+                    root_typing_env,
+                    EarlyBinder::bind(tcx, ty),
+                )
+                .unwrap_or_else(|_| {
+                    EarlyBinder::bind(tcx, ty)
+                        .instantiate(tcx, cur_args)
+                        .skip_norm_wip()
+                })
+        };
+        let make_site = |bb: &str,
+                         idx: usize,
+                         span: rustc_span::Span,
+                         mir_syntax: String|
+         -> MirSiteInfo {
+            MirSiteInfo {
+                caller_def_path: caller_path.clone(),
+                depth,
+                bb: bb.to_string(),
+                stmt_idx: idx,
+                span: ub_rules::format_span(tcx, span),
+                source_snippet: ub_rules::format_source_snippet(tcx, span),
+                mir_syntax,
+            }
         };
 
         for (bb_idx, bb) in body.basic_blocks.iter_enumerated() {
@@ -340,25 +384,41 @@ pub fn analyze_mir_hazards<'tcx>(
                     }
                     continue;
                 }
-                let stmt_span = ub_rules::format_span(tcx, stmt.source_info.span);
+                let stmt_span_raw = stmt.source_info.span;
 
                 // 0. Compiler-lowered MIR intrinsics (`CopyNonOverlapping`, `Assume`)
                 if let StatementKind::Intrinsic(intrinsic) = &stmt.kind {
                     let intr_path = intrinsic_api::lowered_mir_path(intrinsic);
                     match &**intrinsic {
                         NonDivergingIntrinsic::CopyNonOverlapping(copy) => {
-                            let src_op =
-                                ub_rules::bind_operand(tcx, body, &origin_ctx, "src", &copy.src);
-                            let dst_op =
-                                ub_rules::bind_operand(tcx, body, &origin_ctx, "dst", &copy.dst);
+                            let src_op = ub_rules::bind_operand(
+                                tcx,
+                                body,
+                                &origin_ctx,
+                                root_def_id,
+                                &subst_ty,
+                                "src",
+                                &copy.src,
+                            );
+                            let dst_op = ub_rules::bind_operand(
+                                tcx,
+                                body,
+                                &origin_ctx,
+                                root_def_id,
+                                &subst_ty,
+                                "dst",
+                                &copy.dst,
+                            );
                             let cnt_op = ub_rules::bind_operand(
                                 tcx,
                                 body,
                                 &origin_ctx,
+                                root_def_id,
+                                &subst_ty,
                                 "count",
                                 &copy.count,
                             );
-                            let elem_ty = match copy.src.ty(body, tcx).kind() {
+                            let elem_ty = match subst_ty(copy.src.ty(body, tcx)).kind() {
                                 TyKind::RawPtr(inner, _) => Some(*inner),
                                 _ => None,
                             };
@@ -382,14 +442,7 @@ pub fn analyze_mir_hazards<'tcx>(
                                 ub_rules::c1_uninit_exempt_overrides(spec, "C1.1_RawLoad");
                             push_obligation(
                                 "C1.1_RawLoad",
-                                MirSiteInfo {
-                                    caller_def_path: caller_path.clone(),
-                                    depth,
-                                    bb: bb_label.clone(),
-                                    stmt_idx,
-                                    span: stmt_span.clone(),
-                                    mir_syntax: format!("{stmt:?}"),
-                                },
+                                make_site(&bb_label, stmt_idx, stmt_span_raw, format!("{stmt:?}")),
                                 guard.clone(),
                                 vec![src_op.clone(), cnt_op.clone()],
                                 val_sens,
@@ -413,14 +466,7 @@ pub fn analyze_mir_hazards<'tcx>(
                             ));
                             push_obligation(
                                 "C1.2_RawStore",
-                                MirSiteInfo {
-                                    caller_def_path: caller_path.clone(),
-                                    depth,
-                                    bb: bb_label.clone(),
-                                    stmt_idx,
-                                    span: stmt_span.clone(),
-                                    mir_syntax: format!("{stmt:?}"),
-                                },
+                                make_site(&bb_label, stmt_idx, stmt_span_raw, format!("{stmt:?}")),
                                 guard.clone(),
                                 vec![dst_op, src_op, cnt_op],
                                 "not_applicable",
@@ -439,8 +485,15 @@ pub fn analyze_mir_hazards<'tcx>(
                             );
                         }
                         NonDivergingIntrinsic::Assume(cond) => {
-                            let cond_op =
-                                ub_rules::bind_operand(tcx, body, &origin_ctx, "cond", cond);
+                            let cond_op = ub_rules::bind_operand(
+                                tcx,
+                                body,
+                                &origin_ctx,
+                                root_def_id,
+                                &subst_ty,
+                                "cond",
+                                cond,
+                            );
                             push_hazard(
                                 "unchecked_arith_or_index",
                                 "MIR lowered `assume` (`assert_unchecked`) compiler invariant"
@@ -450,14 +503,7 @@ pub fn analyze_mir_hazards<'tcx>(
                             );
                             push_obligation(
                                 "C6.1_UncheckedIntrinsic",
-                                MirSiteInfo {
-                                    caller_def_path: caller_path.clone(),
-                                    depth,
-                                    bb: bb_label.clone(),
-                                    stmt_idx,
-                                    span: stmt_span.clone(),
-                                    mir_syntax: format!("{stmt:?}"),
-                                },
+                                make_site(&bb_label, stmt_idx, stmt_span_raw, format!("{stmt:?}")),
                                 guard.clone(),
                                 vec![cond_op],
                                 "not_applicable",
@@ -500,7 +546,7 @@ pub fn analyze_mir_hazards<'tcx>(
                         lhs,
                         &box_derefs,
                     ) {
-                        let ptr_ty = deref_info.raw_ptr_ty.to_string();
+                        let ptr_ty = subst_ty(deref_info.raw_ptr_ty).to_string();
                         push_hazard(
                             "raw_ptr_write",
                             format!("Dereferences raw pointer `{ptr_ty}` for write"),
@@ -511,23 +557,26 @@ pub fn analyze_mir_hazards<'tcx>(
                             tcx,
                             body,
                             &origin_ctx,
+                            root_def_id,
+                            &subst_ty,
                             "dst",
                             lhs,
                             &deref_info,
                         )];
                         if let Rvalue::Use(op, ..) = rhs {
-                            ops.push(ub_rules::bind_operand(tcx, body, &origin_ctx, "value", op));
+                            ops.push(ub_rules::bind_operand(
+                                tcx,
+                                body,
+                                &origin_ctx,
+                                root_def_id,
+                                &subst_ty,
+                                "value",
+                                op,
+                            ));
                         }
                         push_obligation(
                             "C1.2_RawStore",
-                            MirSiteInfo {
-                                caller_def_path: caller_path.clone(),
-                                depth,
-                                bb: bb_label.clone(),
-                                stmt_idx,
-                                span: stmt_span.clone(),
-                                mir_syntax: format!("{stmt:?}"),
-                            },
+                            make_site(&bb_label, stmt_idx, stmt_span_raw, format!("{stmt:?}")),
                             guard.clone(),
                             ops,
                             "not_applicable",
@@ -540,19 +589,14 @@ pub fn analyze_mir_hazards<'tcx>(
                         if deref_info.has_nonzero_post_deref_offset {
                             push_obligation(
                                 "C2.1_InBoundsOffset",
-                                MirSiteInfo {
-                                    caller_def_path: caller_path.clone(),
-                                    depth,
-                                    bb: bb_label.clone(),
-                                    stmt_idx,
-                                    span: stmt_span.clone(),
-                                    mir_syntax: format!("{stmt:?}"),
-                                },
+                                make_site(&bb_label, stmt_idx, stmt_span_raw, format!("{stmt:?}")),
                                 guard.clone(),
                                 vec![ub_rules::bind_deref_ptr_place(
                                     tcx,
                                     body,
                                     &origin_ctx,
+                                    root_def_id,
+                                    &subst_ty,
                                     "ptr",
                                     lhs,
                                     &deref_info,
@@ -578,12 +622,10 @@ pub fn analyze_mir_hazards<'tcx>(
                                     place,
                                     &box_derefs,
                                 ) {
-                                    let ptr_ty = deref_info.raw_ptr_ty.to_string();
-                                    let val_sens = ub_rules::classify_type_validity(
-                                        tcx,
-                                        deref_info.final_ty,
-                                        0,
-                                    );
+                                    let ptr_ty = subst_ty(deref_info.raw_ptr_ty).to_string();
+                                    let final_ty = subst_ty(deref_info.final_ty);
+                                    let val_sens =
+                                        ub_rules::classify_type_validity(tcx, final_ty, 0);
                                     let (pred_override, slot_override) =
                                         if val_sens == "uninit_allowed" {
                                             ub_rules::c1_uninit_exempt_overrides(
@@ -601,19 +643,19 @@ pub fn analyze_mir_hazards<'tcx>(
                                     );
                                     push_obligation(
                                         "C1.1_RawLoad",
-                                        MirSiteInfo {
-                                            caller_def_path: caller_path.clone(),
-                                            depth,
-                                            bb: bb_label.clone(),
+                                        make_site(
+                                            &bb_label,
                                             stmt_idx,
-                                            span: stmt_span.clone(),
-                                            mir_syntax: format!("{stmt:?}"),
-                                        },
+                                            stmt_span_raw,
+                                            format!("{stmt:?}"),
+                                        ),
                                         guard.clone(),
                                         vec![ub_rules::bind_deref_ptr_place(
                                             tcx,
                                             body,
                                             &origin_ctx,
+                                            root_def_id,
+                                            &subst_ty,
                                             "ptr",
                                             place,
                                             &deref_info,
@@ -626,27 +668,23 @@ pub fn analyze_mir_hazards<'tcx>(
                                         Some(false),
                                     );
                                     if root_is_const_fn
-                                        && ub_rules::ty_has_raw_scalar_bytes(
-                                            tcx,
-                                            deref_info.final_ty,
-                                            0,
-                                        )
+                                        && ub_rules::ty_has_raw_scalar_bytes(tcx, final_ty, 0)
                                     {
                                         push_obligation(
                                             "C3.3_ConstProvenance",
-                                            MirSiteInfo {
-                                                caller_def_path: caller_path.clone(),
-                                                depth,
-                                                bb: bb_label.clone(),
+                                            make_site(
+                                                &bb_label,
                                                 stmt_idx,
-                                                span: stmt_span.clone(),
-                                                mir_syntax: format!("{stmt:?}"),
-                                            },
+                                                stmt_span_raw,
+                                                format!("{stmt:?}"),
+                                            ),
                                             guard.clone(),
                                             vec![ub_rules::bind_deref_ptr_place(
                                                 tcx,
                                                 body,
                                                 &origin_ctx,
+                                                root_def_id,
+                                                &subst_ty,
                                                 "ptr",
                                                 place,
                                                 &deref_info,
@@ -661,7 +699,7 @@ pub fn analyze_mir_hazards<'tcx>(
                                     }
                                 }
                                 if let Some(union_field) = place_union_field(tcx, body, place) {
-                                    let fty = place.ty(body, tcx).ty;
+                                    let fty = subst_ty(place.ty(body, tcx).ty);
                                     let val_sens = ub_rules::classify_type_validity(tcx, fty, 0);
                                     if val_sens != "uninit_allowed" {
                                         push_hazard(
@@ -672,19 +710,19 @@ pub fn analyze_mir_hazards<'tcx>(
                                         );
                                         push_obligation(
                                             "C3.2_UnionFieldRead",
-                                            MirSiteInfo {
-                                                caller_def_path: caller_path.clone(),
-                                                depth,
-                                                bb: bb_label.clone(),
+                                            make_site(
+                                                &bb_label,
                                                 stmt_idx,
-                                                span: stmt_span.clone(),
-                                                mir_syntax: format!("{stmt:?}"),
-                                            },
+                                                stmt_span_raw,
+                                                format!("{stmt:?}"),
+                                            ),
                                             guard.clone(),
                                             vec![ub_rules::bind_place(
                                                 tcx,
                                                 body,
                                                 &origin_ctx,
+                                                root_def_id,
+                                                &subst_ty,
                                                 "union_field",
                                                 place,
                                             )],
@@ -700,19 +738,19 @@ pub fn analyze_mir_hazards<'tcx>(
                                         {
                                             push_obligation(
                                                 "C3.3_ConstProvenance",
-                                                MirSiteInfo {
-                                                    caller_def_path: caller_path.clone(),
-                                                    depth,
-                                                    bb: bb_label.clone(),
+                                                make_site(
+                                                    &bb_label,
                                                     stmt_idx,
-                                                    span: stmt_span.clone(),
-                                                    mir_syntax: format!("{stmt:?}"),
-                                                },
+                                                    stmt_span_raw,
+                                                    format!("{stmt:?}"),
+                                                ),
                                                 guard.clone(),
                                                 vec![ub_rules::bind_place(
                                                     tcx,
                                                     body,
                                                     &origin_ctx,
+                                                    root_def_id,
+                                                    &subst_ty,
                                                     "union_field",
                                                     place,
                                                 )],
@@ -746,19 +784,19 @@ pub fn analyze_mir_hazards<'tcx>(
                                         );
                                         push_obligation(
                                             "C5.1_StaticMutAccess",
-                                            MirSiteInfo {
-                                                caller_def_path: caller_path.clone(),
-                                                depth,
-                                                bb: bb_label.clone(),
+                                            make_site(
+                                                &bb_label,
                                                 stmt_idx,
-                                                span: stmt_span.clone(),
-                                                mir_syntax: format!("{stmt:?}"),
-                                            },
+                                                stmt_span_raw,
+                                                format!("{stmt:?}"),
+                                            ),
                                             guard.clone(),
                                             vec![ub_rules::bind_operand(
                                                 tcx,
                                                 body,
                                                 &origin_ctx,
+                                                root_def_id,
+                                                &subst_ty,
                                                 "static",
                                                 op,
                                             )],
@@ -784,9 +822,10 @@ pub fn analyze_mir_hazards<'tcx>(
                                 place,
                                 &box_derefs,
                             ) {
-                                let ptr_ty = deref_info.raw_ptr_ty.to_string();
+                                let ptr_ty = subst_ty(deref_info.raw_ptr_ty).to_string();
+                                let final_ty = subst_ty(deref_info.final_ty);
                                 let val_sens =
-                                    ub_rules::classify_type_validity(tcx, deref_info.final_ty, 0);
+                                    ub_rules::classify_type_validity(tcx, final_ty, 0);
                                 let (pred_override, slot_override) =
                                     if val_sens == "uninit_allowed" {
                                         ub_rules::c1_uninit_exempt_overrides(spec, "C1.1_RawLoad")
@@ -801,19 +840,19 @@ pub fn analyze_mir_hazards<'tcx>(
                                 );
                                 push_obligation(
                                     "C1.1_RawLoad",
-                                    MirSiteInfo {
-                                        caller_def_path: caller_path.clone(),
-                                        depth,
-                                        bb: bb_label.clone(),
+                                    make_site(
+                                        &bb_label,
                                         stmt_idx,
-                                        span: stmt_span.clone(),
-                                        mir_syntax: format!("{stmt:?}"),
-                                    },
+                                        stmt_span_raw,
+                                        format!("{stmt:?}"),
+                                    ),
                                     guard.clone(),
                                     vec![ub_rules::bind_deref_ptr_place(
                                         tcx,
                                         body,
                                         &origin_ctx,
+                                        root_def_id,
+                                        &subst_ty,
                                         "ptr",
                                         place,
                                         &deref_info,
@@ -827,7 +866,7 @@ pub fn analyze_mir_hazards<'tcx>(
                                 );
                             }
                             if let Some(union_field) = place_union_field(tcx, body, place) {
-                                let fty = place.ty(body, tcx).ty;
+                                let fty = subst_ty(place.ty(body, tcx).ty);
                                 let val_sens = ub_rules::classify_type_validity(tcx, fty, 0);
                                 if val_sens != "uninit_allowed" {
                                     push_hazard(
@@ -838,19 +877,19 @@ pub fn analyze_mir_hazards<'tcx>(
                                     );
                                     push_obligation(
                                         "C3.2_UnionFieldRead",
-                                        MirSiteInfo {
-                                            caller_def_path: caller_path.clone(),
-                                            depth,
-                                            bb: bb_label.clone(),
+                                        make_site(
+                                            &bb_label,
                                             stmt_idx,
-                                            span: stmt_span.clone(),
-                                            mir_syntax: format!("{stmt:?}"),
-                                        },
+                                            stmt_span_raw,
+                                            format!("{stmt:?}"),
+                                        ),
                                         guard.clone(),
                                         vec![ub_rules::bind_place(
                                             tcx,
                                             body,
                                             &origin_ctx,
+                                            root_def_id,
+                                            &subst_ty,
                                             "union_field",
                                             place,
                                         )],
@@ -872,9 +911,10 @@ pub fn analyze_mir_hazards<'tcx>(
                                 place,
                                 &box_derefs,
                             ) {
-                                let ptr_ty = deref_info.raw_ptr_ty.to_string();
+                                let ptr_ty = subst_ty(deref_info.raw_ptr_ty).to_string();
+                                let final_ty = subst_ty(deref_info.final_ty);
                                 let val_sens =
-                                    ub_rules::classify_type_validity(tcx, deref_info.final_ty, 0);
+                                    ub_rules::classify_type_validity(tcx, final_ty, 0);
                                 if matches!(borrow_kind, BorrowKind::Mut { .. }) {
                                     let (pred_override, slot_override) =
                                         if val_sens == "uninit_allowed" {
@@ -895,19 +935,19 @@ pub fn analyze_mir_hazards<'tcx>(
                                     );
                                     push_obligation(
                                         "C1.6_PtrToMutRef",
-                                        MirSiteInfo {
-                                            caller_def_path: caller_path.clone(),
-                                            depth,
-                                            bb: bb_label.clone(),
+                                        make_site(
+                                            &bb_label,
                                             stmt_idx,
-                                            span: stmt_span.clone(),
-                                            mir_syntax: format!("{stmt:?}"),
-                                        },
+                                            stmt_span_raw,
+                                            format!("{stmt:?}"),
+                                        ),
                                         guard.clone(),
                                         vec![ub_rules::bind_deref_ptr_place(
                                             tcx,
                                             body,
                                             &origin_ctx,
+                                            root_def_id,
+                                            &subst_ty,
                                             "ptr",
                                             place,
                                             &deref_info,
@@ -921,7 +961,7 @@ pub fn analyze_mir_hazards<'tcx>(
                                     );
                                 } else if ub_rules::ty_contains_direct_unsafe_cell(
                                     tcx,
-                                    deref_info.final_ty,
+                                    final_ty,
                                     0,
                                 ) {
                                     push_hazard(
@@ -934,19 +974,19 @@ pub fn analyze_mir_hazards<'tcx>(
                                     );
                                     push_obligation(
                                         "C1.5_PtrToCellRef",
-                                        MirSiteInfo {
-                                            caller_def_path: caller_path.clone(),
-                                            depth,
-                                            bb: bb_label.clone(),
+                                        make_site(
+                                            &bb_label,
                                             stmt_idx,
-                                            span: stmt_span.clone(),
-                                            mir_syntax: format!("{stmt:?}"),
-                                        },
+                                            stmt_span_raw,
+                                            format!("{stmt:?}"),
+                                        ),
                                         guard.clone(),
                                         vec![ub_rules::bind_deref_ptr_place(
                                             tcx,
                                             body,
                                             &origin_ctx,
+                                            root_def_id,
+                                            &subst_ty,
                                             "ptr",
                                             place,
                                             &deref_info,
@@ -978,19 +1018,19 @@ pub fn analyze_mir_hazards<'tcx>(
                                     );
                                     push_obligation(
                                         "C1.4_PtrToSharedRef",
-                                        MirSiteInfo {
-                                            caller_def_path: caller_path.clone(),
-                                            depth,
-                                            bb: bb_label.clone(),
+                                        make_site(
+                                            &bb_label,
                                             stmt_idx,
-                                            span: stmt_span.clone(),
-                                            mir_syntax: format!("{stmt:?}"),
-                                        },
+                                            stmt_span_raw,
+                                            format!("{stmt:?}"),
+                                        ),
                                         guard.clone(),
                                         vec![ub_rules::bind_deref_ptr_place(
                                             tcx,
                                             body,
                                             &origin_ctx,
+                                            root_def_id,
+                                            &subst_ty,
                                             "ptr",
                                             place,
                                             &deref_info,
@@ -1005,7 +1045,7 @@ pub fn analyze_mir_hazards<'tcx>(
                                 }
                             }
                             if let Some(union_field) = place_union_field(tcx, body, place) {
-                                let fty = place.ty(body, tcx).ty;
+                                let fty = subst_ty(place.ty(body, tcx).ty);
                                 let val_sens = ub_rules::classify_type_validity(tcx, fty, 0);
                                 if val_sens != "uninit_allowed" {
                                     push_hazard(
@@ -1016,19 +1056,19 @@ pub fn analyze_mir_hazards<'tcx>(
                                     );
                                     push_obligation(
                                         "C3.2_UnionFieldRead",
-                                        MirSiteInfo {
-                                            caller_def_path: caller_path.clone(),
-                                            depth,
-                                            bb: bb_label.clone(),
+                                        make_site(
+                                            &bb_label,
                                             stmt_idx,
-                                            span: stmt_span.clone(),
-                                            mir_syntax: format!("{stmt:?}"),
-                                        },
+                                            stmt_span_raw,
+                                            format!("{stmt:?}"),
+                                        ),
                                         guard.clone(),
                                         vec![ub_rules::bind_place(
                                             tcx,
                                             body,
                                             &origin_ctx,
+                                            root_def_id,
+                                            &subst_ty,
                                             "union_field",
                                             place,
                                         )],
@@ -1055,7 +1095,7 @@ pub fn analyze_mir_hazards<'tcx>(
                                 &box_derefs,
                             ) && deref_info.has_nonzero_post_deref_offset
                             {
-                                let ptr_ty = deref_info.raw_ptr_ty.to_string();
+                                let ptr_ty = subst_ty(deref_info.raw_ptr_ty).to_string();
                                 push_hazard(
                                     "raw_ptr_arith",
                                     format!(
@@ -1066,19 +1106,19 @@ pub fn analyze_mir_hazards<'tcx>(
                                 );
                                 push_obligation(
                                     "C2.1_InBoundsOffset",
-                                    MirSiteInfo {
-                                        caller_def_path: caller_path.clone(),
-                                        depth,
-                                        bb: bb_label.clone(),
+                                    make_site(
+                                        &bb_label,
                                         stmt_idx,
-                                        span: stmt_span.clone(),
-                                        mir_syntax: format!("{stmt:?}"),
-                                    },
+                                        stmt_span_raw,
+                                        format!("{stmt:?}"),
+                                    ),
                                     guard.clone(),
                                     vec![ub_rules::bind_deref_ptr_place(
                                         tcx,
                                         body,
                                         &origin_ctx,
+                                        root_def_id,
+                                        &subst_ty,
                                         "ptr",
                                         place,
                                         &deref_info,
@@ -1096,12 +1136,15 @@ pub fn analyze_mir_hazards<'tcx>(
                             }
                         }
                         Rvalue::Cast(CastKind::Transmute, op, dst_ty) => {
-                            let src_ty = op.ty(body, tcx);
+                            let src_ty = subst_ty(op.ty(body, tcx));
+                            let eff_dst_ty = subst_ty(*dst_ty);
                             let src_ty_str = src_ty.to_string();
-                            let dst_ty_str = dst_ty.to_string();
-                            let dst_val_sens = ub_rules::classify_type_validity(tcx, *dst_ty, 0);
+                            let dst_ty_str = eff_dst_ty.to_string();
+                            let dst_val_sens =
+                                ub_rules::classify_type_validity(tcx, eff_dst_ty, 0);
                             let is_ptr_addr_check =
-                                matches!(src_ty.kind(), TyKind::RawPtr(..)) && dst_ty.is_integral();
+                                matches!(src_ty.kind(), TyKind::RawPtr(..))
+                                    && eff_dst_ty.is_integral();
                             // Pure type-semantic safety check: widening to `MaybeUninit`/uninit-allowed
                             // or transmuting a provably padding-free initialized source into an
                             // unrestricted `arbitrary_init_bits` target cannot violate runtime bit-validity.
@@ -1125,19 +1168,19 @@ pub fn analyze_mir_hazards<'tcx>(
                                 );
                                 push_obligation(
                                     "C3.1_TransmuteAndValidity",
-                                    MirSiteInfo {
-                                        caller_def_path: caller_path.clone(),
-                                        depth,
-                                        bb: bb_label.clone(),
+                                    make_site(
+                                        &bb_label,
                                         stmt_idx,
-                                        span: stmt_span.clone(),
-                                        mir_syntax: format!("{stmt:?}"),
-                                    },
+                                        stmt_span_raw,
+                                        format!("{stmt:?}"),
+                                    ),
                                     guard.clone(),
                                     vec![ub_rules::bind_operand(
                                         tcx,
                                         body,
                                         &origin_ctx,
+                                        root_def_id,
+                                        &subst_ty,
                                         "src",
                                         op,
                                     )],
@@ -1151,23 +1194,23 @@ pub fn analyze_mir_hazards<'tcx>(
                             }
                             if root_is_const_fn
                                 && ub_rules::ty_has_pointer_provenance(tcx, src_ty, 0)
-                                && ub_rules::ty_has_raw_scalar_bytes(tcx, *dst_ty, 0)
+                                && ub_rules::ty_has_raw_scalar_bytes(tcx, eff_dst_ty, 0)
                             {
                                 push_obligation(
                                     "C3.3_ConstProvenance",
-                                    MirSiteInfo {
-                                        caller_def_path: caller_path.clone(),
-                                        depth,
-                                        bb: bb_label.clone(),
+                                    make_site(
+                                        &bb_label,
                                         stmt_idx,
-                                        span: stmt_span.clone(),
-                                        mir_syntax: format!("{stmt:?}"),
-                                    },
+                                        stmt_span_raw,
+                                        format!("{stmt:?}"),
+                                    ),
                                     guard.clone(),
                                     vec![ub_rules::bind_operand(
                                         tcx,
                                         body,
                                         &origin_ctx,
+                                        root_def_id,
+                                        &subst_ty,
                                         "src",
                                         op,
                                     )],
@@ -1198,18 +1241,27 @@ pub fn analyze_mir_hazards<'tcx>(
                             );
                             push_obligation(
                                 "C6.1_UncheckedIntrinsic",
-                                MirSiteInfo {
-                                    caller_def_path: caller_path.clone(),
-                                    depth,
-                                    bb: bb_label.clone(),
-                                    stmt_idx,
-                                    span: stmt_span.clone(),
-                                    mir_syntax: format!("{stmt:?}"),
-                                },
+                                make_site(&bb_label, stmt_idx, stmt_span_raw, format!("{stmt:?}")),
                                 guard.clone(),
                                 vec![
-                                    ub_rules::bind_operand(tcx, body, &origin_ctx, "lhs", &pair.0),
-                                    ub_rules::bind_operand(tcx, body, &origin_ctx, "rhs", &pair.1),
+                                    ub_rules::bind_operand(
+                                        tcx,
+                                        body,
+                                        &origin_ctx,
+                                        root_def_id,
+                                        &subst_ty,
+                                        "lhs",
+                                        &pair.0,
+                                    ),
+                                    ub_rules::bind_operand(
+                                        tcx,
+                                        body,
+                                        &origin_ctx,
+                                        root_def_id,
+                                        &subst_ty,
+                                        "rhs",
+                                        &pair.1,
+                                    ),
                                 ],
                                 "not_applicable",
                                 None,
@@ -1225,12 +1277,13 @@ pub fn analyze_mir_hazards<'tcx>(
                             non_ub_notes.insert(ub_rules::format_non_ub_note(
                                 spec,
                                 "E6_PointerAddrInteger",
-                                &format!("{} as {dst_ty}", op.ty(body, tcx)),
+                                &format!("{} as {dst_ty}", subst_ty(op.ty(body, tcx))),
                             ));
                         }
                         Rvalue::Cast(CastKind::PtrToPtr, op, dst_ty) => {
-                            let src_ty = op.ty(body, tcx);
-                            if let TyKind::RawPtr(dst_inner, _) = dst_ty.kind()
+                            let src_ty = subst_ty(op.ty(body, tcx));
+                            let eff_dst_ty = subst_ty(*dst_ty);
+                            if let TyKind::RawPtr(dst_inner, _) = eff_dst_ty.kind()
                                 && matches!(dst_inner.kind(), TyKind::Dynamic(..))
                                 && !matches!(
                                     src_ty.kind(),
@@ -1239,19 +1292,19 @@ pub fn analyze_mir_hazards<'tcx>(
                             {
                                 push_obligation(
                                     "C2.3_WidePtrMeta",
-                                    MirSiteInfo {
-                                        caller_def_path: caller_path.clone(),
-                                        depth,
-                                        bb: bb_label.clone(),
+                                    make_site(
+                                        &bb_label,
                                         stmt_idx,
-                                        span: stmt_span.clone(),
-                                        mir_syntax: format!("{stmt:?}"),
-                                    },
+                                        stmt_span_raw,
+                                        format!("{stmt:?}"),
+                                    ),
                                     guard.clone(),
                                     vec![ub_rules::bind_operand(
                                         tcx,
                                         body,
                                         &origin_ctx,
+                                        root_def_id,
+                                        &subst_ty,
                                         "ptr",
                                         op,
                                     )],
@@ -1287,6 +1340,7 @@ pub fn analyze_mir_hazards<'tcx>(
                                     Some(inst_closure_args),
                                     depth + 1,
                                     &effective_features,
+                                    Vec::new(),
                                 );
                             }
                         }
@@ -1309,7 +1363,7 @@ pub fn analyze_mir_hazards<'tcx>(
                 continue;
             }
             let term_idx = bb.statements.len();
-            let term_span = ub_rules::format_span(tcx, term.source_info.span);
+            let term_span_raw = term.source_info.span;
             match &term.kind {
                 TerminatorKind::InlineAsm { .. } => {
                     // Option B Miri Scope: `asm!` is outside Miri scope -> blocker ONLY, no UB obligation!
@@ -1354,14 +1408,12 @@ pub fn analyze_mir_hazards<'tcx>(
                         );
                         push_obligation(
                             "C6.1_UncheckedIntrinsic",
-                            MirSiteInfo {
-                                caller_def_path: caller_path.clone(),
-                                depth,
-                                bb: bb_label.clone(),
-                                stmt_idx: term_idx,
-                                span: term_span.clone(),
-                                mir_syntax: "unreachable".to_string(),
-                            },
+                            make_site(
+                                &bb_label,
+                                term_idx,
+                                term_span_raw,
+                                "unreachable".to_string(),
+                            ),
                             guard.clone(),
                             Vec::new(),
                             "not_applicable",
@@ -1390,7 +1442,8 @@ pub fn analyze_mir_hazards<'tcx>(
                     ) && deref_info.final_ty.needs_drop(tcx, typing_env)
                     {
                         let can_unwind = ub_rules::unwind_action_can_unwind(unwind);
-                        let ty_str = deref_info.final_ty.to_string();
+                        let final_ty = subst_ty(deref_info.final_ty);
+                        let ty_str = final_ty.to_string();
                         push_hazard(
                             "drop_in_place",
                             format!("Implicitly drops `*ptr` of type `{ty_str}`"),
@@ -1399,24 +1452,24 @@ pub fn analyze_mir_hazards<'tcx>(
                         );
                         push_obligation(
                             "C4.1_DropInPlace",
-                            MirSiteInfo {
-                                caller_def_path: caller_path.clone(),
-                                depth,
-                                bb: bb_label.clone(),
-                                stmt_idx: term_idx,
-                                span: term_span,
-                                mir_syntax: format!("drop({place:?})"),
-                            },
+                            make_site(
+                                &bb_label,
+                                term_idx,
+                                term_span_raw,
+                                format!("drop({place:?})"),
+                            ),
                             guard.clone(),
                             vec![ub_rules::bind_deref_ptr_place(
                                 tcx,
                                 body,
                                 &origin_ctx,
+                                root_def_id,
+                                &subst_ty,
                                 "ptr",
                                 place,
                                 &deref_info,
                             )],
-                            ub_rules::classify_type_validity(tcx, deref_info.final_ty, 0),
+                            ub_rules::classify_type_validity(tcx, final_ty, 0),
                             None,
                             Vec::new(),
                             Vec::new(),
@@ -1433,7 +1486,7 @@ pub fn analyze_mir_hazards<'tcx>(
                     ..
                 } => {
                     let can_unwind = ub_rules::unwind_action_can_unwind(unwind);
-                    let dest_ty = Some(body.local_decls[destination.local].ty);
+                    let dest_ty = Some(subst_ty(body.local_decls[destination.local].ty));
                     // Inspect call arguments for raw deref / union field / static mut / RuntimeChecks
                     for (arg_i, arg) in args.iter().enumerate() {
                         match &arg.node {
@@ -1445,12 +1498,10 @@ pub fn analyze_mir_hazards<'tcx>(
                                     place,
                                     &box_derefs,
                                 ) {
-                                    let ptr_ty = deref_info.raw_ptr_ty.to_string();
-                                    let val_sens = ub_rules::classify_type_validity(
-                                        tcx,
-                                        deref_info.final_ty,
-                                        0,
-                                    );
+                                    let ptr_ty = subst_ty(deref_info.raw_ptr_ty).to_string();
+                                    let final_ty = subst_ty(deref_info.final_ty);
+                                    let val_sens =
+                                        ub_rules::classify_type_validity(tcx, final_ty, 0);
                                     let (pred_override, slot_override) =
                                         if val_sens == "uninit_allowed" {
                                             ub_rules::c1_uninit_exempt_overrides(
@@ -1470,19 +1521,19 @@ pub fn analyze_mir_hazards<'tcx>(
                                     );
                                     push_obligation(
                                         "C1.1_RawLoad",
-                                        MirSiteInfo {
-                                            caller_def_path: caller_path.clone(),
-                                            depth,
-                                            bb: bb_label.clone(),
-                                            stmt_idx: term_idx,
-                                            span: term_span.clone(),
-                                            mir_syntax: format!("call_arg[{arg_i}] = {place:?}"),
-                                        },
+                                        make_site(
+                                            &bb_label,
+                                            term_idx,
+                                            term_span_raw,
+                                            format!("call_arg[{arg_i}] = {place:?}"),
+                                        ),
                                         guard.clone(),
                                         vec![ub_rules::bind_deref_ptr_place(
                                             tcx,
                                             body,
                                             &origin_ctx,
+                                            root_def_id,
+                                            &subst_ty,
                                             "ptr",
                                             place,
                                             &deref_info,
@@ -1496,7 +1547,7 @@ pub fn analyze_mir_hazards<'tcx>(
                                     );
                                 }
                                 if let Some(union_field) = place_union_field(tcx, body, place) {
-                                    let fty = place.ty(body, tcx).ty;
+                                    let fty = subst_ty(place.ty(body, tcx).ty);
                                     let val_sens = ub_rules::classify_type_validity(tcx, fty, 0);
                                     if val_sens != "uninit_allowed" {
                                         push_hazard(
@@ -1509,19 +1560,19 @@ pub fn analyze_mir_hazards<'tcx>(
                                         );
                                         push_obligation(
                                             "C3.2_UnionFieldRead",
-                                            MirSiteInfo {
-                                                caller_def_path: caller_path.clone(),
-                                                depth,
-                                                bb: bb_label.clone(),
-                                                stmt_idx: term_idx,
-                                                span: term_span.clone(),
-                                                mir_syntax: format!("call_arg[{arg_i}] = {place:?}"),
-                                            },
+                                            make_site(
+                                                &bb_label,
+                                                term_idx,
+                                                term_span_raw,
+                                                format!("call_arg[{arg_i}] = {place:?}"),
+                                            ),
                                             guard.clone(),
                                             vec![ub_rules::bind_place(
                                                 tcx,
                                                 body,
                                                 &origin_ctx,
+                                                root_def_id,
+                                                &subst_ty,
                                                 "union_field",
                                                 place,
                                             )],
@@ -1555,21 +1606,19 @@ pub fn analyze_mir_hazards<'tcx>(
                                         );
                                         push_obligation(
                                             "C5.1_StaticMutAccess",
-                                            MirSiteInfo {
-                                                caller_def_path: caller_path.clone(),
-                                                depth,
-                                                bb: bb_label.clone(),
-                                                stmt_idx: term_idx,
-                                                span: term_span.clone(),
-                                                mir_syntax: format!(
-                                                    "call_arg[{arg_i}] = {static_path}"
-                                                ),
-                                            },
+                                            make_site(
+                                                &bb_label,
+                                                term_idx,
+                                                term_span_raw,
+                                                format!("call_arg[{arg_i}] = {static_path}"),
+                                            ),
                                             guard.clone(),
                                             vec![ub_rules::bind_operand(
                                                 tcx,
                                                 body,
                                                 &origin_ctx,
+                                                root_def_id,
+                                                &subst_ty,
                                                 "static",
                                                 &arg.node,
                                             )],
@@ -1591,7 +1640,7 @@ pub fn analyze_mir_hazards<'tcx>(
 
                     // Case A: Pure Rust indirect `unsafe fn` pointer call (Miri checks ABI & runs target!)
                     let Some(callee_def_id) = dep_callee_def_id(func) else {
-                        let func_ty = func.ty(body, tcx);
+                        let func_ty = subst_ty(func.ty(body, tcx));
                         if let TyKind::FnPtr(_, hdr) = func_ty.kind()
                             && hdr.safety() == Safety::Unsafe
                         {
@@ -1599,6 +1648,8 @@ pub fn analyze_mir_hazards<'tcx>(
                                 tcx,
                                 body,
                                 &origin_ctx,
+                                root_def_id,
+                                &subst_ty,
                                 "callee",
                                 func,
                             )];
@@ -1607,6 +1658,8 @@ pub fn analyze_mir_hazards<'tcx>(
                                     tcx,
                                     body,
                                     &origin_ctx,
+                                    root_def_id,
+                                    &subst_ty,
                                     &format!("arg{i}"),
                                     &a.node,
                                 ));
@@ -1619,14 +1672,12 @@ pub fn analyze_mir_hazards<'tcx>(
                             );
                             push_obligation(
                                 "C6.2_TargetFeatureAndFnPtrAbi",
-                                MirSiteInfo {
-                                    caller_def_path: caller_path.clone(),
-                                    depth,
-                                    bb: bb_label.clone(),
-                                    stmt_idx: term_idx,
-                                    span: term_span,
-                                    mir_syntax: format!("indirect_call({func_ty})"),
-                                },
+                                make_site(
+                                    &bb_label,
+                                    term_idx,
+                                    term_span_raw,
+                                    format!("indirect_call({func_ty})"),
+                                ),
                                 guard.clone(),
                                 ops,
                                 "not_applicable",
@@ -1797,14 +1848,12 @@ pub fn analyze_mir_hazards<'tcx>(
                         );
                         if let Some(obl_id) = push_obligation(
                             "C6.2_TargetFeatureAndFnPtrAbi",
-                            MirSiteInfo {
-                                caller_def_path: caller_path.clone(),
-                                depth,
-                                bb: bb_label.clone(),
-                                stmt_idx: term_idx,
-                                span: term_span.clone(),
-                                mir_syntax: format!("{pub_path}(...)"),
-                            },
+                            make_site(
+                                &bb_label,
+                                term_idx,
+                                term_span_raw,
+                                format!("{pub_path}(...)"),
+                            ),
                             guard.clone(),
                             args.iter()
                                 .enumerate()
@@ -1813,6 +1862,8 @@ pub fn analyze_mir_hazards<'tcx>(
                                         tcx,
                                         body,
                                         &origin_ctx,
+                                        root_def_id,
+                                        &subst_ty,
                                         &format!("arg{i}"),
                                         &a.node,
                                     )
@@ -1863,15 +1914,23 @@ pub fn analyze_mir_hazards<'tcx>(
                                     2 => "arg2",
                                     _ => "arg",
                                 };
-                                ub_rules::bind_operand(tcx, body, &origin_ctx, role, &a.node)
+                                ub_rules::bind_operand(
+                                    tcx,
+                                    body,
+                                    &origin_ctx,
+                                    root_def_id,
+                                    &subst_ty,
+                                    role,
+                                    &a.node,
+                                )
                             })
                             .collect();
                         let val_sens = dest_ty
                             .map(|t| ub_rules::classify_type_validity(tcx, t, 0))
                             .unwrap_or("generic_or_unknown");
-                        let arg0_pointee_ty = args
-                            .first()
-                            .and_then(|a| ub_rules::extract_ptr_pointee_ty(tcx, a.node.ty(body, tcx)));
+                        let arg0_pointee_ty = args.first().and_then(|a| {
+                            ub_rules::extract_ptr_pointee_ty(tcx, subst_ty(a.node.ty(body, tcx)))
+                        });
 
                         for m in callee_matches {
                             // Avoid duplicate/spurious C6.2 fallback when `tcx.codegen_fn_attrs`
@@ -1934,14 +1993,12 @@ pub fn analyze_mir_hazards<'tcx>(
                             };
                             push_obligation(
                                 effective_rule_id,
-                                MirSiteInfo {
-                                    caller_def_path: caller_path.clone(),
-                                    depth,
-                                    bb: bb_label.clone(),
-                                    stmt_idx: term_idx,
-                                    span: term_span.clone(),
-                                    mir_syntax: format!("{pub_path}(...)"),
-                                },
+                                make_site(
+                                    &bb_label,
+                                    term_idx,
+                                    term_span_raw,
+                                    format!("{pub_path}(...)"),
+                                ),
                                 guard.clone(),
                                 bound_args.clone(),
                                 effective_val_sens,
@@ -1958,21 +2015,19 @@ pub fn analyze_mir_hazards<'tcx>(
                                 && let Some(ret_ty) = dest_ty
                                 && ub_rules::ty_has_pointer_provenance(
                                     tcx,
-                                    arg0.node.ty(body, tcx),
+                                    subst_ty(arg0.node.ty(body, tcx)),
                                     0,
                                 )
                                 && ub_rules::ty_has_raw_scalar_bytes(tcx, ret_ty, 0)
                             {
                                 push_obligation(
                                     "C3.3_ConstProvenance",
-                                    MirSiteInfo {
-                                        caller_def_path: caller_path.clone(),
-                                        depth,
-                                        bb: bb_label.clone(),
-                                        stmt_idx: term_idx,
-                                        span: term_span.clone(),
-                                        mir_syntax: format!("{pub_path}(...)"),
-                                    },
+                                    make_site(
+                                        &bb_label,
+                                        term_idx,
+                                        term_span_raw,
+                                        format!("{pub_path}(...)"),
+                                    ),
                                     guard.clone(),
                                     bound_args.clone(),
                                     effective_val_sens,
@@ -1998,7 +2053,15 @@ pub fn analyze_mir_hazards<'tcx>(
                                     2 => "arg2",
                                     _ => "arg",
                                 };
-                                ub_rules::bind_operand(tcx, body, &origin_ctx, role, &a.node)
+                                ub_rules::bind_operand(
+                                    tcx,
+                                    body,
+                                    &origin_ctx,
+                                    root_def_id,
+                                    &subst_ty,
+                                    role,
+                                    &a.node,
+                                )
                             })
                             .collect();
                         push_hazard(
@@ -2011,14 +2074,12 @@ pub fn analyze_mir_hazards<'tcx>(
                         );
                         push_obligation(
                             "C7.2_UnsafeTraitContract",
-                            MirSiteInfo {
-                                caller_def_path: caller_path.clone(),
-                                depth,
-                                bb: bb_label.clone(),
-                                stmt_idx: term_idx,
-                                span: term_span.clone(),
-                                mir_syntax: format!("{pub_path}(...)"),
-                            },
+                            make_site(
+                                &bb_label,
+                                term_idx,
+                                term_span_raw,
+                                format!("{pub_path}(...)"),
+                            ),
                             guard.clone(),
                             bound_args,
                             "not_applicable",
@@ -2085,6 +2146,17 @@ pub fn analyze_mir_hazards<'tcx>(
                         && target_did.is_local()
                         && tcx.is_mir_available(target_did)
                     {
+                        let callee_param_origins: Vec<String> = args
+                            .iter()
+                            .map(|a| {
+                                ub_rules::format_operand_origin(
+                                    tcx,
+                                    body,
+                                    &a.node,
+                                    &origin_ctx.local_origins,
+                                )
+                            })
+                            .collect();
                         enqueue_target(
                             &mut queue,
                             &mut visited,
@@ -2093,6 +2165,7 @@ pub fn analyze_mir_hazards<'tcx>(
                             expand_target_args,
                             depth + 1,
                             &effective_features,
+                            callee_param_origins,
                         );
                     }
                 }
@@ -2314,6 +2387,7 @@ mod tests {
                 bb: "bb0".to_string(),
                 stmt_idx: 0,
                 span: "src/lib.rs:1".to_string(),
+                source_snippet: None,
                 mir_syntax: "*p".to_string(),
             },
             GuardConditionInfo::default(),
@@ -2354,6 +2428,7 @@ mod tests {
                 bb: "bb0".to_string(),
                 stmt_idx: 0,
                 span: "src/lib.rs:1".to_string(),
+                source_snippet: None,
                 mir_syntax: "_0 = &(*_1)".to_string(),
             },
             GuardConditionInfo::default(),
@@ -2395,6 +2470,7 @@ mod tests {
                 bb: "bb0".to_string(),
                 stmt_idx: 0,
                 span: "src/lib.rs:1".to_string(),
+                source_snippet: None,
                 mir_syntax: "core::ptr::read_unaligned(...)".to_string(),
             },
             GuardConditionInfo::default(),

@@ -871,6 +871,8 @@ pub fn build_api_context<'tcx>(
                 bb: "trait_decl".to_string(),
                 stmt_idx: 0,
                 span: item.location.clone(),
+                source_snippet: ub_rules::format_source_snippet(tcx, tcx.def_span(def_id))
+                    .or_else(|| Some(item.signature.clone())),
                 mir_syntax: item.signature.clone(),
             },
             GuardConditionInfo::default(),
@@ -911,6 +913,7 @@ pub fn build_api_context<'tcx>(
                 pointee_ty: None,
                 entry_origin: format!("param:{}({})", p.index, p.name),
                 wrapper_tags: p.wrapper_tags.clone(),
+                layout: None,
             })
             .collect();
         for m in self_matches {
@@ -925,6 +928,8 @@ pub fn build_api_context<'tcx>(
                         bb: "decl_only".to_string(),
                         stmt_idx: 0,
                         span: item.location.clone(),
+                        source_snippet: ub_rules::format_source_snippet(tcx, tcx.def_span(def_id))
+                            .or_else(|| Some(item.signature.clone())),
                         mir_syntax: item.signature.clone(),
                     },
                     GuardConditionInfo::default(),
@@ -997,6 +1002,7 @@ pub fn build_api_context<'tcx>(
                     pointee_ty: None,
                     entry_origin: format!("param:{}({})", p.index, p.name),
                     wrapper_tags: p.wrapper_tags.clone(),
+                    layout: None,
                 })
                 .collect();
             let owner_desc = match type_fingerprints.first() {
@@ -1022,6 +1028,8 @@ pub fn build_api_context<'tcx>(
                     bb: "entry".to_string(),
                     stmt_idx: 0,
                     span: item.location.clone(),
+                    source_snippet: ub_rules::format_source_snippet(tcx, tcx.def_span(def_id))
+                        .or_else(|| Some(item.signature.clone())),
                     mir_syntax: item.signature.clone(),
                 },
                 GuardConditionInfo::default(),

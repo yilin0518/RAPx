@@ -10,7 +10,7 @@ use crate::{
     agent::{
         model::{
             BoundOperand, GuardConditionInfo, GuardedObligation, MirSiteInfo, ObligationSummary,
-            SiteExitsInfo,
+            OperandLayoutInfo, SiteExitsInfo,
         },
         spec::{AgentSafetySpec, AtomicPredicate, UbOperationRuleSpec},
     },
@@ -21,10 +21,10 @@ use rustc_hir::{def::DefKind, def_id::DefId};
 use rustc_middle::{
     middle::codegen_fn_attrs::TargetFeatureKind,
     mir::{
-        BasicBlock, Body, CastKind, Local, Operand, Place, ProjectionElem, Rvalue, StatementKind,
-        SwitchTargets, TerminatorKind, UnwindAction,
+        BasicBlock, BinOp, Body, CastKind, Local, Operand, Place, ProjectionElem, Rvalue,
+        StatementKind, SwitchTargets, TerminatorKind, UnwindAction,
     },
-    ty::{Ty, TyCtxt, TyKind},
+    ty::{Ty, TyCtxt, TyKind, TypeVisitableExt},
 };
 use rustc_span::{BytePos, ExpnKind, Span};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -449,11 +449,14 @@ pub fn ty_is_padding_free_initialized<'tcx>(
     }
 }
 
-/// Extract pointee `Ty` if `ty` is `*const T`, `*mut T`, `&T`, `&mut T`, `NonNull<T>`, or `Unique<T>`.
+/// Extract pointee `Ty` if `ty` is `*const T`, `*mut T`, `&T`, `&mut T`, `Box<T>`, `NonNull<T>`, or `Unique<T>`.
 pub fn extract_ptr_pointee_ty<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>) -> Option<Ty<'tcx>> {
     match ty.kind() {
         TyKind::RawPtr(inner, _) | TyKind::Ref(_, inner, _) => Some(*inner),
         TyKind::Adt(adt, args) => {
+            if adt.is_box() {
+                return Some(args.type_at(0));
+            }
             let path = tcx.def_path_str(adt.did());
             if path.contains("NonNull") || path.contains("Unique") {
                 args.types().next()
@@ -462,6 +465,114 @@ pub fn extract_ptr_pointee_ty<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>) -> Option<T
             }
         }
         _ => None,
+    }
+}
+
+/// Find the dynamically-sized tail of a Rust type (following the last field of a struct/tuple).
+pub fn unsized_tail_ty<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>, depth: usize) -> Option<Ty<'tcx>> {
+    if depth > 8 {
+        return None;
+    }
+    match ty.kind() {
+        TyKind::Slice(_) | TyKind::Str | TyKind::Dynamic(..) | TyKind::Foreign(_) => Some(ty),
+        TyKind::Tuple(elems) => elems
+            .last()
+            .and_then(|last| unsized_tail_ty(tcx, *last, depth + 1)),
+        TyKind::Adt(adt, args) if adt.is_struct() => adt
+            .non_enum_variant()
+            .fields
+            .raw
+            .last()
+            .and_then(|f| unsized_tail_ty(tcx, f.ty(tcx, *args).skip_norm_wip(), depth + 1)),
+        _ => None,
+    }
+}
+
+/// Sound zero-byte check: returns `true` ONLY if the total accessed byte size of `ty` is
+/// provably `0` at compile time:
+/// - Sized compile-time ZST (`layout.is_sized() && layout.size.bytes() == 0`, e.g. `()`, `[u64; 0]`), OR
+/// - Unsized slice-tailed DST whose sized head is 0 bytes AND slice element is itself a compile-time ZST
+///   (e.g. `[()]`, `struct Wrap([()])`).
+///
+/// Unsized slices with non-ZST elements (e.g. `[u8]`, `[MaybeUninit<u8>]`, `str`, `UninitSlice`)
+/// or `dyn Trait` ALWAYS return `false`, even though `rustc_abi::Layout::size` reports `0` for their
+/// sized head prefix!
+pub fn is_proven_zero_byte_pointee<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    owner_def_id: DefId,
+    ty: Ty<'tcx>,
+) -> bool {
+    let Some(layout) = layout_of_ty(tcx, owner_def_id, ty) else {
+        return false;
+    };
+    if layout.is_sized() {
+        return layout.size.bytes() == 0;
+    }
+    if layout.size.bytes() != 0 {
+        return false;
+    }
+    match unsized_tail_ty(tcx, ty, 0).map(|t| t.kind()) {
+        Some(TyKind::Slice(elem)) => is_proven_zero_byte_pointee(tcx, owner_def_id, *elem),
+        _ => false,
+    }
+}
+
+/// Sound alignment-1 check: returns `true` ONLY when `align_of::<ty>() == 1` is statically known.
+/// Accepts sized types (`u8`, `MaybeUninit<u8>`) and slice-tailed DSTs (`[u8]`, `[MaybeUninit<u8>]`,
+/// `str`, `UninitSlice`), while rejecting `dyn Trait` (whose alignment is dynamic in the vtable).
+pub fn is_proven_align_one_pointee<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    owner_def_id: DefId,
+    ty: Ty<'tcx>,
+) -> bool {
+    let Some(layout) = layout_of_ty(tcx, owner_def_id, ty) else {
+        return false;
+    };
+    if layout.is_unsized()
+        && matches!(
+            unsized_tail_ty(tcx, ty, 0).map(|t| t.kind()),
+            Some(TyKind::Dynamic(..) | TyKind::Foreign(_)) | None
+        )
+    {
+        return false;
+    }
+    layout.align.bytes() == 1
+}
+
+/// Compute structured compiler layout metadata for an operand type (or its pointee type when pointer-like).
+pub fn compute_operand_layout<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    owner_def_id: DefId,
+    ty: Ty<'tcx>,
+) -> OperandLayoutInfo {
+    let target_ty = extract_ptr_pointee_ty(tcx, ty).unwrap_or(ty);
+    let is_generic = target_ty.has_param() || matches!(target_ty.kind(), TyKind::Alias(..));
+    let layout = layout_of_ty(tcx, owner_def_id, target_ty);
+    let is_zst = is_proven_zero_byte_pointee(tcx, owner_def_id, target_ty);
+    let is_sized = layout.is_some_and(|l| l.is_sized());
+    let size_bytes = if is_sized {
+        layout.map(|l| l.size.bytes())
+    } else if is_zst {
+        Some(0)
+    } else {
+        None
+    };
+    let align_bytes = match layout {
+        None => None,
+        Some(l) if l.is_unsized() => match unsized_tail_ty(tcx, target_ty, 0).map(|t| t.kind()) {
+            Some(TyKind::Dynamic(..) | TyKind::Foreign(_)) | None => None,
+            _ => Some(l.align.bytes()),
+        },
+        Some(l) => Some(l.align.bytes()),
+    };
+
+    OperandLayoutInfo {
+        target_ty: target_ty.to_string(),
+        is_sized,
+        size_bytes,
+        align_bytes,
+        is_zst,
+        is_generic,
     }
 }
 
@@ -539,7 +650,7 @@ fn format_place_with_origin<'tcx>(
     cur
 }
 
-fn format_operand_origin<'tcx>(
+pub fn format_operand_origin<'tcx>(
     tcx: TyCtxt<'tcx>,
     body: &Body<'tcx>,
     op: &Operand<'tcx>,
@@ -558,13 +669,49 @@ fn format_operand_origin<'tcx>(
     }
 }
 
-/// Build a lightweight local-to-entry origin map (3 relaxation passes) plus
-/// the set of `RuntimeChecks` locals (`ub_checks` / overflow flags).
+/// Idempotently mark an origin expression as having undergone pointer offset arithmetic,
+/// capping string length to keep grouped formulas compact across loops.
+pub fn append_offset_origin(base: &str) -> String {
+    let s = if base.ends_with("+offset") {
+        base.to_string()
+    } else {
+        format!("{base}+offset")
+    };
+    if s.chars().count() > 120 {
+        let mut trimmed: String = s.chars().take(110).collect();
+        trimmed.push_str("..+offset");
+        trimmed
+    } else {
+        s
+    }
+}
+
+fn is_entry_rooted(origin: &str) -> bool {
+    origin.starts_with("param:")
+        || origin.starts_with("callee_param:")
+        || origin.starts_with("static:")
+}
+
+fn insert_or_upgrade_origin(origins: &mut HashMap<Local, String>, loc: Local, candidate: String) {
+    match origins.get(&loc) {
+        None => {
+            origins.insert(loc, candidate);
+        }
+        Some(existing) if !is_entry_rooted(existing) && is_entry_rooted(&candidate) => {
+            origins.insert(loc, candidate);
+        }
+        _ => {}
+    }
+}
+
+/// Build a lightweight local-to-entry origin map (5 relaxation passes, supporting cross-call
+/// `param_origins` propagation and loop-friendly `+offset` folding) plus the set of
+/// `RuntimeChecks` locals (`ub_checks` / overflow flags).
 pub fn build_body_origin_context<'tcx>(
     tcx: TyCtxt<'tcx>,
     body: &Body<'tcx>,
     depth: usize,
-    root_param_names: &[String],
+    param_origins: &[String],
 ) -> BodyOriginContext {
     let mut origins: HashMap<Local, String> = HashMap::new();
     let mut runtime_check_locals: HashSet<Local> = HashSet::new();
@@ -572,19 +719,24 @@ pub fn build_body_origin_context<'tcx>(
     for arg_idx in 0..body.arg_count {
         let local = Local::from_usize(arg_idx + 1);
         let label = if depth == 0 {
-            let name = root_param_names
-                .get(arg_idx)
-                .filter(|s| !s.is_empty())
-                .map(String::as_str)
-                .unwrap_or("_");
-            format!("param:{arg_idx}({name})")
+            if let Some(raw) = param_origins.get(arg_idx).filter(|s| !s.is_empty()) {
+                if raw.starts_with("param:") {
+                    raw.clone()
+                } else {
+                    format!("param:{arg_idx}({raw})")
+                }
+            } else {
+                format!("param:{arg_idx}(_)")
+            }
+        } else if let Some(propagated) = param_origins.get(arg_idx).filter(|s| !s.is_empty()) {
+            propagated.clone()
         } else {
             format!("callee_param:{arg_idx}")
         };
         origins.insert(local, label);
     }
 
-    for _pass in 0..3 {
+    for _pass in 0..5 {
         for bb in body.basic_blocks.iter() {
             for stmt in &bb.statements {
                 let StatementKind::Assign(assign) = &stmt.kind else {
@@ -606,32 +758,40 @@ pub fn build_body_origin_context<'tcx>(
                             runtime_check_locals.insert(lhs.local);
                         }
                         let expr = format_operand_origin(tcx, body, op, &origins);
-                        origins.entry(lhs.local).or_insert(expr);
+                        insert_or_upgrade_origin(&mut origins, lhs.local, expr);
                     }
                     Rvalue::Ref(_, _, p)
                     | Rvalue::RawPtr(_, p)
                     | Rvalue::CopyForDeref(p)
                     | Rvalue::Discriminant(p) => {
                         let expr = format_place_with_origin(tcx, body, p, &origins);
-                        origins.entry(lhs.local).or_insert(expr);
+                        insert_or_upgrade_origin(&mut origins, lhs.local, expr);
                     }
                     Rvalue::Cast(_, op, _) => {
                         let expr = format_operand_origin(tcx, body, op, &origins);
-                        origins.entry(lhs.local).or_insert(expr);
+                        insert_or_upgrade_origin(&mut origins, lhs.local, expr);
                     }
                     Rvalue::UnaryOp(uop, op) => {
                         let inner = format_operand_origin(tcx, body, op, &origins);
-                        origins
-                            .entry(lhs.local)
-                            .or_insert_with(|| format!("{uop:?}({inner})"));
+                        insert_or_upgrade_origin(&mut origins, lhs.local, format!("{uop:?}({inner})"));
+                    }
+                    Rvalue::BinaryOp(BinOp::Offset, pair) => {
+                        let sa = format_operand_origin(tcx, body, &pair.0, &origins);
+                        insert_or_upgrade_origin(
+                            &mut origins,
+                            lhs.local,
+                            append_offset_origin(&sa),
+                        );
                     }
                     Rvalue::BinaryOp(bop, pair) => {
                         let (a, b) = &**pair;
                         let sa = format_operand_origin(tcx, body, a, &origins);
                         let sb = format_operand_origin(tcx, body, b, &origins);
-                        origins
-                            .entry(lhs.local)
-                            .or_insert_with(|| format!("({sa} {bop:?} {sb})"));
+                        insert_or_upgrade_origin(
+                            &mut origins,
+                            lhs.local,
+                            format!("({sa} {bop:?} {sb})"),
+                        );
                     }
                     _ => {}
                 }
@@ -654,9 +814,42 @@ pub fn build_body_origin_context<'tcx>(
                 if let Some(arg0) = args.first() {
                     let a0 = format_operand_origin(tcx, body, &arg0.node, &origins);
                     if path.ends_with("::is_null") {
-                        origins
-                            .entry(destination.local)
-                            .or_insert_with(|| format!("{a0}.is_null()"));
+                        insert_or_upgrade_origin(
+                            &mut origins,
+                            destination.local,
+                            format!("{a0}.is_null()"),
+                        );
+                    } else if path.ends_with("::add")
+                        || path.ends_with("::sub")
+                        || path.ends_with("::offset")
+                        || path.ends_with("::byte_add")
+                        || path.ends_with("::byte_sub")
+                        || path.ends_with("::byte_offset")
+                        || path.ends_with("::wrapping_add")
+                        || path.ends_with("::wrapping_sub")
+                        || path.ends_with("::wrapping_offset")
+                        || path.ends_with("::wrapping_byte_add")
+                        || path.ends_with("::wrapping_byte_sub")
+                        || path.ends_with("::wrapping_byte_offset")
+                    {
+                        let arg0_ty = arg0.node.ty(body, tcx);
+                        let is_ptr_like = matches!(arg0_ty.kind(), TyKind::RawPtr(..) | TyKind::Ref(..))
+                            || matches!(arg0_ty.kind(), TyKind::Adt(adt, _) if tcx.def_path_str(adt.did()).contains("NonNull"));
+                        if is_ptr_like || path.contains("ptr::") || path.contains("NonNull") {
+                            insert_or_upgrade_origin(
+                                &mut origins,
+                                destination.local,
+                                append_offset_origin(&a0),
+                            );
+                        }
+                    } else if path.ends_with("::new_unchecked")
+                        || path.ends_with("::assume_init")
+                        || path.ends_with("::assume_init_ref")
+                        || path.ends_with("::assume_init_mut")
+                        || path.ends_with("::as_non_null_ptr")
+                        || path.ends_with("::as_slice")
+                    {
+                        insert_or_upgrade_origin(&mut origins, destination.local, a0);
                     } else if path.ends_with("::as_ptr")
                         || path.ends_with("::as_mut_ptr")
                         || path.ends_with("::cast")
@@ -668,13 +861,17 @@ pub fn build_body_origin_context<'tcx>(
                         || path.ends_with("::addr")
                     {
                         let short = path.rsplit("::").next().unwrap_or("call");
-                        origins
-                            .entry(destination.local)
-                            .or_insert_with(|| format!("{a0}.{short}()"));
+                        insert_or_upgrade_origin(
+                            &mut origins,
+                            destination.local,
+                            format!("{a0}.{short}()"),
+                        );
                     } else if path.ends_with("::len") {
-                        origins
-                            .entry(destination.local)
-                            .or_insert_with(|| format!("{a0}.len()"));
+                        insert_or_upgrade_origin(
+                            &mut origins,
+                            destination.local,
+                            format!("{a0}.len()"),
+                        );
                     }
                 }
             }
@@ -687,15 +884,17 @@ pub fn build_body_origin_context<'tcx>(
     }
 }
 
-/// Bind a MIR `Operand` to a structured `BoundOperand`.
+/// Bind a MIR `Operand` to a structured `BoundOperand` with monomorphized type & layout metadata.
 pub fn bind_operand<'tcx>(
     tcx: TyCtxt<'tcx>,
     body: &Body<'tcx>,
     origin_ctx: &BodyOriginContext,
+    layout_owner_def_id: DefId,
+    subst_ty: &dyn Fn(Ty<'tcx>) -> Ty<'tcx>,
     role: &str,
     op: &Operand<'tcx>,
 ) -> BoundOperand {
-    let ty = op.ty(body, tcx);
+    let ty = subst_ty(op.ty(body, tcx));
     BoundOperand {
         role: role.to_string(),
         mir_expr: format!("{op:?}"),
@@ -703,18 +902,21 @@ pub fn bind_operand<'tcx>(
         pointee_ty: pointee_ty_str(tcx, ty),
         entry_origin: format_operand_origin(tcx, body, op, &origin_ctx.local_origins),
         wrapper_tags: operand_wrapper_tags(tcx, ty),
+        layout: Some(compute_operand_layout(tcx, layout_owner_def_id, ty)),
     }
 }
 
-/// Bind a MIR `Place` to a structured `BoundOperand`.
+/// Bind a MIR `Place` to a structured `BoundOperand` with monomorphized type & layout metadata.
 pub fn bind_place<'tcx>(
     tcx: TyCtxt<'tcx>,
     body: &Body<'tcx>,
     origin_ctx: &BodyOriginContext,
+    layout_owner_def_id: DefId,
+    subst_ty: &dyn Fn(Ty<'tcx>) -> Ty<'tcx>,
     role: &str,
     place: &Place<'tcx>,
 ) -> BoundOperand {
-    let ty = place.ty(body, tcx).ty;
+    let ty = subst_ty(place.ty(body, tcx).ty);
     BoundOperand {
         role: role.to_string(),
         mir_expr: format!("{place:?}"),
@@ -722,27 +924,32 @@ pub fn bind_place<'tcx>(
         pointee_ty: pointee_ty_str(tcx, ty),
         entry_origin: format_place_with_origin(tcx, body, place, &origin_ctx.local_origins),
         wrapper_tags: operand_wrapper_tags(tcx, ty),
+        layout: Some(compute_operand_layout(tcx, layout_owner_def_id, ty)),
     }
 }
 
 /// Bind a raw-pointer-dereferencing MIR `Place` (`*ptr`, `(*ptr).field`, etc.)
-/// with uniform pointer `ty`, `pointee_ty`, and pointer `wrapper_tags` matching
-/// pointer-taking function calls for Stage II forward/backward analysis.
+/// with uniform pointer `ty`, `pointee_ty`, pointer `wrapper_tags`, and `layout` metadata.
 pub fn bind_deref_ptr_place<'tcx>(
     tcx: TyCtxt<'tcx>,
     body: &Body<'tcx>,
     origin_ctx: &BodyOriginContext,
+    layout_owner_def_id: DefId,
+    subst_ty: &dyn Fn(Ty<'tcx>) -> Ty<'tcx>,
     role: &str,
     place: &Place<'tcx>,
     deref_info: &RawDerefInfo<'tcx>,
 ) -> BoundOperand {
+    let raw_ptr_ty = subst_ty(deref_info.raw_ptr_ty);
+    let pointee_ty = subst_ty(deref_info.pointee_ty);
     BoundOperand {
         role: role.to_string(),
         mir_expr: format!("{place:?}"),
-        ty: deref_info.raw_ptr_ty.to_string(),
-        pointee_ty: Some(deref_info.pointee_ty.to_string()),
+        ty: raw_ptr_ty.to_string(),
+        pointee_ty: Some(pointee_ty.to_string()),
         entry_origin: format_place_with_origin(tcx, body, place, &origin_ctx.local_origins),
-        wrapper_tags: operand_wrapper_tags(tcx, deref_info.raw_ptr_ty),
+        wrapper_tags: operand_wrapper_tags(tcx, raw_ptr_ty),
+        layout: Some(compute_operand_layout(tcx, layout_owner_def_id, raw_ptr_ty)),
     }
 }
 
@@ -1022,6 +1229,36 @@ pub fn format_span(tcx: TyCtxt<'_>, span: Span) -> String {
     let loc = sm.lookup_char_pos(span.source_callsite().lo());
     let file = loc.file.name.prefer_remapped_unconditionally().to_string();
     format!("{file}:{}", loc.line)
+}
+
+/// Extract a compact single-line Rust source snippet for `span` (truncated to 200 chars).
+pub fn format_source_snippet(tcx: TyCtxt<'_>, span: Span) -> Option<String> {
+    let cs = span.source_callsite();
+    if cs.is_dummy() {
+        return None;
+    }
+    let sm = tcx.sess.source_map();
+    let raw = sm
+        .span_to_snippet(cs)
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| {
+            let loc = sm.lookup_char_pos(cs.lo());
+            loc.file
+                .get_line(loc.line.saturating_sub(1))
+                .map(|cow| cow.into_owned())
+        })?;
+    let collapsed = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    if collapsed.is_empty() {
+        return None;
+    }
+    if collapsed.chars().count() > 200 {
+        let mut s: String = collapsed.chars().take(197).collect();
+        s.push_str("...");
+        Some(s)
+    } else {
+        Some(collapsed)
+    }
 }
 
 /// Extract explicitly enabled `#[target_feature]` names for a concrete function/method.

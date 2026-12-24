@@ -1,6 +1,6 @@
 ---
 name: rapx-safety-doc
-description: Use when generating, auditing, or verifying `# Safety` (and companion `# Panics`/behavioral) documentation for Unsafe Rust APIs using RAPx Stage I (19 Miri-scope UB obligations), Stage II (Z3/layout/struct-invariant discharge & backward slicing), and Stage III (deterministic Bidirectional Miri Oracle via `cargo rapx agent verify-miri`, three-layer consistency rendering, and `Contract D` audit triage).
+description: Use when generating, auditing, or verifying `# Safety` (and companion `# Panics`/behavioral) documentation for Unsafe Rust APIs using RAPx Stage I (19 Miri-scope UB obligations), Stage II (compiler-fact attribution, source-level projection, and E1–E4 struct invariant view — no formal proof / no SMT), and Stage III (deterministic Bidirectional Miri Oracle via `cargo rapx agent verify-miri`, three-layer consistency rendering, and `Contract D` audit triage).
 ---
 
 # RAPx Agent-Assisted Unsafe Rust Safety Documentation Generation & Auditing
@@ -45,11 +45,11 @@ Inspect `api_ctx.json` in this exact routing order:
 2. **Check `miri_scope`**:
    - If `miri_scope.miri_testable == false`, record `miri_scope.blockers` (e.g. foreign FFI, `asm!`), skip Step 2 Miri execution for the blocked paths, and annotate output with `[NOT MIRI-VERIFIED: <blocker>]`.
 3. **Inspect Stage I & Stage II Outputs**:
-   - `guarded_obligations`: 19-rule Miri-detectable UB operations (`C1.1`–`C7.2`), `atomic_predicates`, `guard`, `operands`, `exemptions`, `exits`.
-   - `stage2_inference.obligation_verdicts`: per-predicate `status` (`discharged` / `residual` / `conditional_residual`), machine certificate (`TypeLayoutIdentity`, `StaticParamType`, `DominatingBranchZ3Unsat`, `DominatingPriorStore`, `LocallyFreshSource`, `CheckedStructInvariant`), and **`miri_falsification_probe_applicable`**.
-   - `stage2_inference.grouped_residual_clauses`: **primary deduplicated Stage III checklist** merging repeated loop/branch sites by `(rule_id, predicate_id, slot_id, normalized_target)` with `site_count`, `sites`, `distinct_guards`, and `obligation_ids` / `clause_ids` linking back to per-site `mir_slice`.
-   - `stage2_inference.candidate_contract_clauses`: full per-site backward-sliced `guard => condition` formulas, `bound_entry_targets`, `mir_slice`, and **`mentions_private_self_field`** (use for drill-down from `grouped_residual_clauses`).
-   - `stage2_inference.struct_invariant_view`: `encapsulation_closed`, `verified_invariant_protected_fields`, `guaranteed_target_features` (constructor-gated capability-token invariants), `inferred_invariant_hints`.
+   - `guarded_obligations`: 19-rule Miri-detectable UB operations (`C1.1`–`C7.2`), `atomic_predicates`, `guard`, `site.source_snippet`, `operands` (with compiler-extracted `layout`: `size_bytes`, `align_bytes`, `is_sized`, `is_zst`, `is_generic` and cross-call `entry_origin`), `exemptions`, `exits`.
+   - `stage2_inference.obligation_verdicts`: per-predicate `status` (`discharged` / `residual` / `conditional_residual`), compiler-fact certificate (`TypeLayoutIdentity`, `StaticParamType`, `DominatingPriorStore`, `LocallyFreshSource`, `CheckedStructInvariant` — no SMT/Z3), and **`miri_falsification_probe_applicable`**.
+   - `stage2_inference.grouped_residual_clauses`: **primary deduplicated Stage III checklist** merging repeated loop/branch sites by `(rule_id, predicate_id, slot_id, normalized_target)` with `site_count`, `sites`, `distinct_guards`, `source_snippets`, `operand_layout`, `mitigation_hints`, and `obligation_ids` / `clause_ids` linking back to per-site `mir_slice`.
+   - `stage2_inference.candidate_contract_clauses`: full per-site backward-sliced `guard => condition` formulas, `source_snippet`, `rust_explanation`, `operand_layout`, non-binding `mitigation_hints`, `bound_entry_targets`, `mir_slice`, and **`mentions_private_self_field`** (use for drill-down from `grouped_residual_clauses`).
+   - `stage2_inference.struct_invariant_view`: `encapsulation_closed`, `invariant_existence_triggers` (`E1_SafeConsumerUsesUnsafe`, `E2_PureSafeUnsafeMethod`, `E3_ConstructorTargetFeature`, `E4_PrivateUnsafePrimitiveField` — all gated on private-field prerequisite), `pure_safe_unsafe_methods`, `verified_invariant_protected_fields`, `guaranteed_target_features` (constructor-gated capability-token invariants collected across all structs), `inferred_invariant_hints`.
    - `canonical_slots`: check which slots rolled up to `"discharged_in_stage2"`.
    - `active_non_ub_notes`: observed `E1`–`E6` non-UB behaviors for companion doc checking/generation.
    - `unsafe_callees`: check `dispatch_kind` (`concrete_trait_impl` was already expanded via MIR BFS; `generic_or_dyn_trait` relies on the callee trait method's `doc_safety_excerpt`).

@@ -307,6 +307,19 @@ pub struct GuardedObligation {
     pub required_target_features: Vec<String>,
 }
 
+/// Machine-extracted layout summary for a bound operand or its pointee type.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct OperandLayoutInfo {
+    pub target_ty: String,
+    pub is_sized: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub size_bytes: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub align_bytes: Option<u64>,
+    pub is_zst: bool,
+    pub is_generic: bool,
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct MirSiteInfo {
     pub caller_def_path: String,
@@ -314,6 +327,8 @@ pub struct MirSiteInfo {
     pub bb: String,
     pub stmt_idx: usize,
     pub span: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_snippet: Option<String>,
     pub mir_syntax: String,
 }
 
@@ -337,6 +352,9 @@ pub struct BoundOperand {
     pub entry_origin: String,
     /// Wrapper/pointer classification tags on this operand's type.
     pub wrapper_tags: Vec<String>,
+    /// Compiler-extracted layout metadata for this operand (or its pointee type when pointer-like).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub layout: Option<OperandLayoutInfo>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -398,8 +416,8 @@ pub struct PredicateVerdict {
     /// One of `"discharged"`, `"residual"`, `"conditional_residual"`.
     pub status: String,
     /// Machine certificate when `status == "discharged"`:
-    /// `"TypeLayoutIdentity"` | `"StaticParamType"` | `"DominatingBranchZ3Unsat"` |
-    /// `"DominatingPriorStore"` | `"LocallyFreshSource"` | `"CheckedStructInvariant"`.
+    /// `"TypeLayoutIdentity"` | `"StaticParamType"` | `"DominatingPriorStore"` |
+    /// `"LocallyFreshSource"` | `"CheckedStructInvariant"`.
     pub certificate_kind: Option<String>,
     pub certificate_detail: String,
     /// Active non-debug dominating path guards (`Rule B3`).
@@ -422,6 +440,14 @@ pub struct CandidateContractClause {
     pub mentions_private_self_field: bool,
     pub candidate_formula: String,
     pub mir_slice: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_snippet: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rust_explanation: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub operand_layout: Option<OperandLayoutInfo>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mitigation_hints: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -441,6 +467,12 @@ pub struct GroupedResidualClause {
     pub clause_ids: Vec<String>,
     pub distinct_guards: Vec<String>,
     pub representative_formula: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub source_snippets: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub operand_layout: Option<OperandLayoutInfo>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mitigation_hints: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -457,6 +489,10 @@ pub struct StructInvariantView {
     pub verified_invariant_protected_fields: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub guaranteed_target_features: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub invariant_existence_triggers: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pure_safe_unsafe_methods: Vec<String>,
     pub inferred_invariant_hints: Vec<String>,
 }
 
